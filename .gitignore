@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+frontend/node_modules/
+frontend/dist/
+research_state/jivvy.db*
+research_state/logs/
+research_state/hidden_evals/
+.env

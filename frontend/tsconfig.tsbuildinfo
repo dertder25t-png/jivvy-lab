@@ -1,0 +1,1 @@
+{"root":["./src/App.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/components/AgentsView.tsx","./src/components/ChatView.tsx","./src/components/DashboardView.tsx","./src/components/ExperimentsView.tsx","./src/components/HistoryView.tsx","./src/components/MemoryView.tsx","./src/components/SystemView.tsx"],"version":"5.9.3"}

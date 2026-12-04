@@ -1,0 +1,114 @@
+import {
+  Activity,
+  BookOpen,
+  Bot,
+  FlaskConical,
+  GitBranch,
+  MessageSquare,
+  Sliders,
+} from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { api, telemetryWsUrl } from './api';
+import { AgentsView } from './components/AgentsView';
+import { ChatView } from './components/ChatView';
+import { DashboardView } from './components/DashboardView';
+import { ExperimentsView } from './components/ExperimentsView';
+import { HistoryView } from './components/HistoryView';
+import { MemoryView } from './components/MemoryView';
+import { SystemView } from './components/SystemView';
+import type { TelemetrySnapshot } from './types';
+
+type Tab = 'dashboard' | 'experiments' | 'memory' | 'chat' | 'agents' | 'history' | 'system';
+
+const TABS: Array<{ id: Tab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+  { id: 'dashboard', label: 'Dashboard', icon: Activity },
+  { id: 'experiments', label: 'Experiments', icon: FlaskConical },
+  { id: 'memory', label: 'Memory', icon: BookOpen },
+  { id: 'chat', label: 'Research Chat', icon: MessageSquare },
+  { id: 'agents', label: 'Agents & CLI', icon: Bot },
+  { id: 'history', label: 'Dev History', icon: GitBranch },
+  { id: 'system', label: 'System & PWA', icon: Sliders },
+];
+
+export default function App() {
+  const [tab, setTab] = useState<Tab>('dashboard');
+  const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
+  const [wsConnected, setWsConnected] = useState(false);
+
+  useEffect(() => {
+    let ws: WebSocket | null = null;
+    let fallbackTimer: number | null = null;
+    let unmounted = false;
+
+    api<TelemetrySnapshot>('/api/telemetry')
+      .then((snap) => !unmounted && setTelemetry(snap))
+      .catch(() => {});
+
+    function connect() {
+      ws = new WebSocket(telemetryWsUrl());
+      ws.onopen = () => setWsConnected(true);
+      ws.onmessage = (ev) => {
+        try {
+          setTelemetry(JSON.parse(ev.data));
+        } catch {
+          // ignore
+        }
+      };
+      ws.onclose = () => {
+        setWsConnected(false);
+        if (!unmounted) {
+          fallbackTimer = window.setTimeout(connect, 4000);
+        }
+      };
+    }
+
+    connect();
+    return () => {
+      unmounted = true;
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      ws?.close();
+    };
+  }, []);
+
+  return (
+    <div className="min-h-screen bg-zinc-950 text-zinc-100">
+      <header className="sticky top-0 z-20 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur">
+        <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-3">
+          <div className="flex items-center gap-2.5">
+            <div className="h-2.5 w-2.5 rounded-full bg-emerald-400" />
+            <h1 className="text-sm font-semibold tracking-tight">Jivvy AI Research Lab</h1>
+          </div>
+          <div className="text-[11px] font-mono text-zinc-400">
+            {telemetry ? `RAM ${telemetry.ram.percent}% • Mode: ${telemetry.resource_mode}` : 'Initializing'}
+          </div>
+        </div>
+        <nav className="mx-auto flex max-w-6xl gap-1 overflow-x-auto px-4 pb-2">
+          {TABS.map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              onClick={() => setTab(id)}
+              className={`flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
+                tab === id
+                  ? 'bg-zinc-800 text-white'
+                  : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              {label}
+            </button>
+          ))}
+        </nav>
+      </header>
+
+      <main className="mx-auto max-w-6xl p-4">
+        {tab === 'dashboard' && <DashboardView telemetry={telemetry} wsConnected={wsConnected} />}
+        {tab === 'experiments' && <ExperimentsView />}
+        {tab === 'memory' && <MemoryView />}
+        {tab === 'chat' && <ChatView />}
+        {tab === 'agents' && <AgentsView />}
+        {tab === 'history' && <HistoryView />}
+        {tab === 'system' && <SystemView />}
+      </main>
+    </div>
+  );
+}

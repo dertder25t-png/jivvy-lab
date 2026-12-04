@@ -1,0 +1,72 @@
+# Jivvy ai Research Lab
+
+Build a lightweight, local-first AI research administration platform for developing, testing, and improving local AI systems.
+
+## Environment
+
+- Kubuntu, Framework laptop, 32GB RAM.
+- AMD RX 6700 XT / 7900 XT eGPU.
+- Antigravity CLI and Claude Code already installed.
+- Integrate existing research code and inference engines; do not unnecessarily rebuild them.
+- Portable architecture for future deployment on a dedicated Proxmox server.
+
+## AI Roles
+
+- **Gemini:** Lead researcher, literature review, hypothesis generation, strict experiment planning, implementation auditing, and results analysis.
+- **Claude:** Implements approved plans, optimizes code, and fixes technical problems.
+- **Python controller:** Independently executes benchmarks, enforces specifications, monitors processes, and records results.
+- **Local AI:** Experimental subject.
+
+## Core Features
+
+- **Dashboard:** Live tokens/sec, accuracy, latency, VRAM, RAM, temperatures, experiment progress, and performance comparisons.
+- **Research memory:** Track papers, discoveries, attempted/unattempted ideas, failed approaches, hypotheses, and next steps.
+- **Experiment manager:** Approve, queue, execute, pause, resume, and compare experiments.
+- **Development history:** Git commits, code changes, reasons, performance impact, and rollback.
+- **Research chat:** Discuss ideas with Gemini and automatically delegate approved implementations to Claude.
+- **Agent manager:** Status, permissions, token consumption, usage budgets, and activity.
+- **Watchdog:** Detect crashes, stalls, overheating, disconnected eGPU, and recover where possible.
+- **Mobile access:** Responsive installable PWA using Cloudflare Tunnel + Access. No Tailscale.
+- **Resource management:** Research, background, gaming, battery, and overnight modes.
+- **Portability:** Export/import research history and configurations.
+
+## Research Integrity
+
+- Lock approved experiment specifications and benchmarks using permissions and hashes.
+- Never silently reduce sample sizes, modify evaluation criteria, mock real experiments, fabricate results, or introduce methodological shortcuts.
+- Do not abandon feasible experiments based solely on predicted failure.
+- Require approval for methodology changes.
+- Preserve negative and inconclusive results.
+- Keep hidden evaluation datasets inaccessible to both agents.
+- Record genuine technical limitations with evidence.
+- Separate implementation, evaluation, and auditing.
+
+## Token Efficiency
+
+- Use authenticated CLI integrations where supported; avoid additional paid APIs.
+- Cloud models remain idle during normal testing.
+- Invoke agents only for planning, implementation, unexpected errors, auditing, and meaningful results.
+- Retrieve relevant research summaries instead of entire conversation histories.
+- Use deterministic monitoring, structured JSON, context compression, caching, and configurable agent budgets.
+- Never confuse agent token budgets with approved experimental compute budgets.
+
+## Architecture
+
+- React + Vite + TypeScript + Tailwind.
+- FastAPI + SQLite + WebSockets.
+- Git, systemd, persistent experiment queue.
+- AMD hardware monitoring.
+- Minimal dependencies and no unnecessary background services.
+- Target near-zero idle CPU usage, zero idle GPU usage, and zero idle cloud token consumption.
+
+## Implementation
+
+Inspect the existing environment and research repository first. Verify installed CLI capabilities. Reuse working components.
+
+Gemini produces a concise, actionable implementation plan. Claude implements it faithfully. Gemini audits the changes before independent testing.
+
+Build the simplest functional MVP first, then expand incrementally. Prioritize reliability, research integrity, low resource usage, and mobile administration over visual complexity.
+
+Use a minimal dark interface. Avoid placeholder functionality, unnecessary abstractions, verbose explanations, and excessive documentation. Test actual functionality and report failures accurately.
+
+Maintain compact shared state files so both agents can resume development without rereading the entire repository.

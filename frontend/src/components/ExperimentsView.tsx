@@ -1,0 +1,259 @@
+import { Lock, Pause, Play, Plus, Square, Terminal } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { api } from '../api';
+import type { Experiment } from '../types';
+
+export function ExperimentsView() {
+  const [experiments, setExperiments] = useState<Experiment[]>([]);
+  const [title, setTitle] = useState('');
+  const [hypothesis, setHypothesis] = useState('');
+  const [scriptPath, setScriptPath] = useState('experiments/baseline_benchmark.py');
+  const [argsText, setArgsText] = useState('--iterations 25000 --dim 64 --seed 42');
+  const [budgetS, setBudgetS] = useState(300);
+  const [useEgpu, setUseEgpu] = useState(true);
+  const [error, setError] = useState('');
+  const [logView, setLogView] = useState<{ id: number; text: string } | null>(null);
+
+  async function load() {
+    const data = await api<Experiment[]>('/api/experiments');
+    setExperiments(data);
+  }
+
+  useEffect(() => {
+    load().catch((e) => setError(String(e)));
+  }, []);
+
+  async function createExp(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    try {
+      const args = argsText.trim() ? argsText.trim().split(/\s+/) : [];
+      await api('/api/experiments', {
+        method: 'POST',
+        body: JSON.stringify({
+          title,
+          hypothesis,
+          script_path: scriptPath,
+          args,
+          spec: { evaluator: 'python_controller', strict_integrity: true },
+          compute_budget_s: Number(budgetS) || 300,
+          use_egpu: useEgpu,
+        }),
+      });
+      setTitle('');
+      setHypothesis('');
+      await load();
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function action(id: number, act: 'approve' | 'start' | 'pause' | 'resume' | 'cancel') {
+    setError('');
+    try {
+      await api(`/api/experiments/${id}/${act}`, {
+        method: 'POST',
+        body: act === 'approve' ? JSON.stringify({ approved_by: 'researcher' }) : undefined,
+      });
+      await load();
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function viewLogs(id: number) {
+    const res = await api<{ log: string }>(`/api/experiments/${id}/logs`);
+    setLogView({ id, text: res.log || '(no logs yet)' });
+  }
+
+  async function saveNegativeNotes(id: number) {
+    const notes = window.prompt('Record negative/inconclusive result notes:');
+    if (notes === null) return;
+    await api(`/api/experiments/${id}/notes`, {
+      method: 'POST',
+      body: JSON.stringify({ negative_result_notes: notes }),
+    });
+    await load();
+  }
+
+  return (
+    <div className="space-y-4">
+      {error && (
+        <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+          {error}
+        </div>
+      )}
+
+      <form onSubmit={createExp} className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
+        <div className="flex items-center justify-between">
+          <h3 className="text-sm font-medium text-zinc-200">New Experiment Specification</h3>
+          <span className="text-[11px] text-zinc-500">Locked with SHA-256 on approval</span>
+        </div>
+        <div className="grid gap-3 md:grid-cols-2">
+          <input
+            required
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="Experiment title (e.g. Baseline FP16 Throughput)"
+            className="rounded border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
+          />
+          <input
+            value={scriptPath}
+            onChange={(e) => setScriptPath(e.target.value)}
+            placeholder="Script path"
+            className="rounded border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none"
+          />
+          <input
+            value={hypothesis}
+            onChange={(e) => setHypothesis(e.target.value)}
+            placeholder="Hypothesis"
+            className="rounded border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
+          />
+          <input
+            value={argsText}
+            onChange={(e) => setArgsText(e.target.value)}
+            placeholder="CLI args"
+            className="rounded border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none"
+          />
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-4 text-xs text-zinc-400">
+            <label className="flex items-center gap-1.5">
+              <span>Budget (s):</span>
+              <input
+                type="number"
+                value={budgetS}
+                onChange={(e) => setBudgetS(Number(e.target.value))}
+                className="w-20 rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs text-zinc-100"
+              />
+            </label>
+            <label className="flex items-center gap-1.5">
+              <input type="checkbox" checked={useEgpu} onChange={(e) => setUseEgpu(e.target.checked)} />
+              <span>Prefer eGPU</span>
+            </label>
+          </div>
+          <button
+            type="submit"
+            className="flex items-center gap-1.5 rounded bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
+          >
+            <Plus className="h-3.5 w-3.5" /> Create Draft
+          </button>
+        </div>
+      </form>
+
+      <div className="space-y-2.5">
+        {experiments.map((exp) => (
+          <div key={exp.id} className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-xs text-zinc-500">#{exp.id}</span>
+                  <h4 className="text-sm font-medium text-zinc-100">{exp.title}</h4>
+                  <span className="rounded bg-zinc-800 px-2 py-0.5 text-[11px] uppercase text-zinc-300">
+                    {exp.status}
+                  </span>
+                  {exp.locked === 1 && (
+                    <span className="flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-400">
+                      <Lock className="h-3 w-3" /> Locked
+                    </span>
+                  )}
+                </div>
+                {exp.hypothesis && <p className="mt-1 text-xs text-zinc-400">{exp.hypothesis}</p>}
+                <div className="mt-1.5 flex flex-wrap gap-3 text-[11px] font-mono text-zinc-500">
+                  <span>{exp.script_path}</span>
+                  {exp.spec_hash && <span>spec:{exp.spec_hash.slice(0, 10)}</span>}
+                  {exp.git_commit && <span>git:{exp.git_commit}</span>}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {exp.locked === 0 && (
+                  <button
+                    onClick={() => action(exp.id, 'approve')}
+                    className="flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-300 hover:bg-emerald-500/20"
+                  >
+                    <Lock className="h-3 w-3" /> Approve & Lock
+                  </button>
+                )}
+                {(exp.status === 'queued' || exp.status === 'completed' || exp.status === 'failed' || exp.status === 'cancelled') && exp.locked === 1 && (
+                  <button
+                    onClick={() => action(exp.id, 'start')}
+                    className="flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-xs text-white hover:bg-emerald-500"
+                  >
+                    <Play className="h-3 w-3" /> Run
+                  </button>
+                )}
+                {exp.status === 'running' && (
+                  <button
+                    onClick={() => action(exp.id, 'pause')}
+                    className="flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-300"
+                  >
+                    <Pause className="h-3 w-3" /> Pause
+                  </button>
+                )}
+                {exp.status === 'paused' && (
+                  <button
+                    onClick={() => action(exp.id, 'resume')}
+                    className="flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs text-sky-300"
+                  >
+                    <Play className="h-3 w-3" /> Resume
+                  </button>
+                )}
+                {(exp.status === 'running' || exp.status === 'paused') && (
+                  <button
+                    onClick={() => action(exp.id, 'cancel')}
+                    className="flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs text-rose-300"
+                  >
+                    <Square className="h-3 w-3" /> Stop
+                  </button>
+                )}
+                <button
+                  onClick={() => viewLogs(exp.id)}
+                  className="flex items-center gap-1 rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-300 hover:border-zinc-700"
+                >
+                  <Terminal className="h-3 w-3" /> Logs
+                </button>
+                <button
+                  onClick={() => saveNegativeNotes(exp.id)}
+                  className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-400 hover:text-zinc-200"
+                >
+                  + Note
+                </button>
+              </div>
+            </div>
+
+            {exp.metrics_json && exp.metrics_json !== '{}' && (
+              <pre className="mt-2.5 overflow-x-auto rounded bg-zinc-950 p-2 text-[11px] font-mono text-emerald-300">
+                {exp.metrics_json}
+              </pre>
+            )}
+            {exp.negative_result_notes && (
+              <div className="mt-2 rounded border border-amber-500/20 bg-amber-500/5 px-2.5 py-1.5 text-xs text-amber-200">
+                <strong>Preserved Note:</strong> {exp.negative_result_notes}
+              </div>
+            )}
+            {exp.error_message && (
+              <pre className="mt-2 overflow-x-auto rounded border border-rose-500/30 bg-rose-500/10 p-2 text-[11px] font-mono text-rose-300">
+                {exp.error_message}
+              </pre>
+            )}
+          </div>
+        ))}
+      </div>
+
+      {logView && (
+        <div className="rounded-lg border border-zinc-700 bg-zinc-950 p-4">
+          <div className="flex items-center justify-between pb-2">
+            <span className="text-xs font-medium text-zinc-300">Experiment #{logView.id} Output</span>
+            <button onClick={() => setLogView(null)} className="text-xs text-zinc-400 hover:text-white">
+              Close
+            </button>
+          </div>
+          <pre className="max-h-64 overflow-auto text-[11px] font-mono text-zinc-300 whitespace-pre-wrap">
+            {logView.text}
+          </pre>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,24 @@
+{
+  "updated_at": "2026-12-04T20:14:35.434547+00:00",
+  "resource_mode": "research",
+  "experiment_counts": {
+    "completed": 1
+  },
+  "recent_experiments": [
+    {
+      "id": 1,
+      "title": "Test Baseline Run",
+      "status": "completed",
+      "spec_hash": "c43cb4c016d834699cb726941fd534ef0368379beb4f87d7b27aa38afbeb3d1b",
+      "metrics_json": "{\"tokens_per_sec\": 90677605.16, \"latency_ms\": 0.0004, \"accuracy\": 0.7114, \"vram_mb\": 0.0, \"elapsed_s\": 0.0018, \"checksum\": 24.33886}"
+    }
+  ],
+  "active_memory": [
+    {
+      "id": 1,
+      "category": "hypothesis",
+      "title": "Test Hypothesis",
+      "status": "active"
+    }
+  ]
+}

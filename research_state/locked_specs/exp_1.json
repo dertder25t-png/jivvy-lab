@@ -1,0 +1,19 @@
+{
+  "id": 1,
+  "title": "Test Baseline Run",
+  "script_path": "experiments/baseline_benchmark.py",
+  "args": [
+    "--iterations",
+    "5000",
+    "--dim",
+    "32",
+    "--seed",
+    "7"
+  ],
+  "spec": {},
+  "compute_budget_s": 30,
+  "spec_hash": "c43cb4c016d834699cb726941fd534ef0368379beb4f87d7b27aa38afbeb3d1b",
+  "benchmark_hash": "109acd9f1dcfe0072ee4457184909924daea1e094a01d13ab39db02b9c23dfa3",
+  "approved_by": "tester",
+  "locked_at": "2026-12-04T20:14:35.207783+00:00"
+}
