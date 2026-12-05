@@ -46,12 +46,75 @@ from .services.exporter import (
 )
 from .services.git_history import annotate_commit, get_commit_diff, get_git_history, rollback_commit
 from .services.hardware import get_telemetry_snapshot, run_egpu_recover, run_egpu_unplug
-from .services.watchdog import run_watchdog_check, watchdog_loop
+from .services.watchdog import evaluate_watchers, run_watchdog_check, set_watcher_callback, watchdog_loop
+
+
+def _on_watcher_triggered(watcher: dict[str, Any], reason: str) -> bool:
+    session_id = str(watcher.get("session_id") or "default")
+    agent = str(watcher.get("agent") or "agy")
+    with CHAT_JOBS_LOCK:
+        already_running = any(j["status"] == "running" and j["session_id"] == session_id for j in CHAT_JOBS.values())
+    if already_running:
+        return False
+    trigger_prompt = f"[WATCHER: {watcher.get('name')}]\n{reason}\n\nINSTRUCTION:\n{watcher.get('prompt')}"
+    with db_session() as conn:
+        conn.execute(
+            """
+            INSERT INTO chat_messages (session_id, sender, content, plan_json, plan_status, created_at)
+            VALUES (?, 'user', ?, ?, 'none', ?)
+            """,
+            (
+                session_id,
+                f"[Watcher · {watcher.get('name')}] {reason[:300]}",
+                json.dumps({"watcher_id": watcher.get("id"), "watcher_name": watcher.get("name")}),
+                utc_now(),
+            ),
+        )
+    _launch_chat_stream_job(
+        session_id=session_id,
+        target_agent=agent,
+        builder_agent="claude" if agent != "claude" else "agy",
+        role=f"Watcher ({watcher.get('name')})",
+        prompt=trigger_prompt,
+        model=None,
+        builder_model=None,
+        permission_mode=str(watcher.get("permission_mode") or "auto"),
+        include_context=True,
+        request_plan=False,
+        workflow_preset="chat",
+    )
+    return True
+
+
+PENDING_MANUAL_WATCHERS: list[tuple[dict[str, Any], str]] = []
+PENDING_WATCHERS_LOCK = threading.Lock()
+
+
+def _drain_pending_watchers_for_session(session_id: str) -> None:
+    """Retry any queued manual or deferred automatic watcher alerts once a chat job finishes."""
+    while True:
+        next_item: tuple[dict[str, Any], str] | None = None
+        with PENDING_WATCHERS_LOCK:
+            for idx, (w, _reason) in enumerate(PENDING_MANUAL_WATCHERS):
+                if str(w.get("session_id") or "default") == session_id:
+                    next_item = PENDING_MANUAL_WATCHERS.pop(idx)
+                    break
+        if next_item is None:
+            break
+        w, reason = next_item
+        if not _on_watcher_triggered(w, reason):
+            with PENDING_WATCHERS_LOCK:
+                PENDING_MANUAL_WATCHERS.insert(0, (w, reason))
+            return
+        # One job was launched for this session; remaining watchers will drain when it finishes.
+        return
+    evaluate_watchers(on_trigger=_on_watcher_triggered)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
+    set_watcher_callback(_on_watcher_triggered)
     stop_event = asyncio.Event()
     task = asyncio.create_task(watchdog_loop(stop_event))
     try:
@@ -188,6 +251,28 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "hidden_evals_dir": str(HIDDEN_EVALS_DIR),
         "cli_tools": discover_cli_tools(),
+    }
+
+
+@app.get("/api/system/restart-safety")
+def restart_safety() -> dict[str, Any]:
+    """Report whether the server can be restarted without interrupting active chats or experiments."""
+    with CHAT_JOBS_LOCK:
+        active_chat_jobs = sum(1 for j in CHAT_JOBS.values() if j.get("status") == "running")
+    with db_session() as conn:
+        running_experiments = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM experiments WHERE status = 'running'"
+        ).fetchone()["cnt"]
+    reasons: list[str] = []
+    if active_chat_jobs:
+        reasons.append(f"{active_chat_jobs} active chat job(s) running")
+    if running_experiments:
+        reasons.append(f"{running_experiments} experiment(s) running")
+    return {
+        "safe_to_restart": active_chat_jobs == 0 and running_experiments == 0,
+        "active_chat_jobs": active_chat_jobs,
+        "running_experiments": running_experiments,
+        "reasons": reasons,
     }
 
 
@@ -803,6 +888,8 @@ def _launch_chat_stream_job(
                     CHAT_JOBS[job_id]["message"] = msg_row
                     CHAT_JOBS[job_id]["conversation_id"] = current_conv
             _push_job_event(job_id, {"type": "done", "status": final_job_status, "message": msg_row})
+            if final_job_status != "cancelled":
+                _drain_pending_watchers_for_session(session_id)
             break
 
     threading.Thread(target=worker, daemon=True).start()
@@ -1301,6 +1388,107 @@ def resolve_watchdog_event(event_id: int) -> dict[str, Any]:
     with db_session() as conn:
         conn.execute("UPDATE watchdog_events SET resolved = 1 WHERE id = ?", (event_id,))
     return {"resolved": event_id}
+
+
+class WatcherCreateReq(BaseModel):
+    name: str
+    watch_type: str = "periodic"  # log_file | experiment | periodic
+    target: str = ""
+    trigger_pattern: str = ""
+    agent: str = "agy"
+    session_id: str = "default"
+    prompt: str
+    interval_s: int = 60
+    oneshot: bool = False
+
+
+class WatcherPatchReq(BaseModel):
+    enabled: bool | None = None
+    interval_s: int | None = None
+
+
+@app.get("/api/watchers")
+def list_watchers() -> list[dict[str, Any]]:
+    with db_session() as conn:
+        rows = conn.execute("SELECT * FROM agent_watchers ORDER BY id DESC").fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/watchers")
+def create_watcher(req: WatcherCreateReq) -> dict[str, Any]:
+    if req.watch_type not in ("log_file", "experiment", "periodic"):
+        raise HTTPException(status_code=400, detail="watch_type must be log_file, experiment, or periodic")
+    if req.agent not in ("agy", "claude", "gemini"):
+        raise HTTPException(status_code=400, detail="Invalid agent")
+    with db_session() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO agent_watchers
+            (name, watch_type, target, trigger_pattern, agent, session_id, prompt, interval_s, oneshot, enabled, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+            """,
+            (
+                req.name.strip() or "Watcher",
+                req.watch_type,
+                req.target.strip(),
+                req.trigger_pattern.strip(),
+                req.agent,
+                req.session_id.strip() or "default",
+                req.prompt.strip(),
+                max(10, int(req.interval_s)),
+                1 if req.oneshot else 0,
+                utc_now(),
+            ),
+        )
+        row = conn.execute("SELECT * FROM agent_watchers WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return dict(row)
+
+
+@app.patch("/api/watchers/{watcher_id}")
+def update_watcher(watcher_id: int, req: WatcherPatchReq) -> dict[str, Any]:
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM agent_watchers WHERE id = ?", (watcher_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Watcher not found")
+        conn.execute(
+            """
+            UPDATE agent_watchers
+            SET enabled = COALESCE(?, enabled),
+                interval_s = COALESCE(?, interval_s)
+            WHERE id = ?
+            """,
+            (
+                (1 if req.enabled else 0) if req.enabled is not None else None,
+                max(10, req.interval_s) if req.interval_s is not None else None,
+                watcher_id,
+            ),
+        )
+        updated = conn.execute("SELECT * FROM agent_watchers WHERE id = ?", (watcher_id,)).fetchone()
+    return dict(updated)
+
+
+@app.delete("/api/watchers/{watcher_id}")
+def delete_watcher(watcher_id: int) -> dict[str, Any]:
+    with db_session() as conn:
+        conn.execute("DELETE FROM agent_watchers WHERE id = ?", (watcher_id,))
+    return {"deleted": watcher_id}
+
+
+@app.post("/api/watchers/{watcher_id}/trigger")
+def trigger_watcher_now(watcher_id: int) -> dict[str, Any]:
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM agent_watchers WHERE id = ?", (watcher_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Watcher not found")
+        w = dict(row)
+    reason = f"Manual trigger of watcher '{w['name']}'"
+    if _on_watcher_triggered(w, reason):
+        with db_session() as conn:
+            conn.execute("UPDATE agent_watchers SET last_triggered_at = ? WHERE id = ?", (utc_now(), watcher_id))
+        return {"triggered": watcher_id, "queued": False}
+    with PENDING_WATCHERS_LOCK:
+        PENDING_MANUAL_WATCHERS.append((w, reason))
+    return {"triggered": watcher_id, "queued": True}
 
 
 # ---------- Portability & Mobile Access (Cloudflare Tunnel + Access) ----------

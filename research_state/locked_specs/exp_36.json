@@ -1,0 +1,21 @@
+{
+  "id": 36,
+  "title": "[StreamCoder] T1 ROCm plain, 25-task slice (-fa off)",
+  "script_path": "experiments/streamcoder_runner.py",
+  "args": [
+    "--label",
+    "rocm-plain-slice25-faoff",
+    "--mode",
+    "plain",
+    "--slice",
+    "25",
+    "--backend",
+    "rocm"
+  ],
+  "spec": {},
+  "compute_budget_s": 3600,
+  "spec_hash": "42955577242062267149d0d780d32cb61e2f58d2dad9e05a20677b1f641ea626",
+  "benchmark_hash": "667bdc5fc03d356c606f7edc46649bc29fbe8ea4042a946a0aa1043cbbdc936d",
+  "approved_by": "claude-for-user",
+  "locked_at": "2026-12-05T01:31:28.690035+00:00"
+}

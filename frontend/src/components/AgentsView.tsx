@@ -1,7 +1,23 @@
-import { Bot, Check, Terminal, X } from 'lucide-react';
+import { Bot, Check, Eye, Play, Terminal, Trash2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from '../api';
 import type { AgentConfig, AgentRun, CliToolStatus } from '../types';
+
+interface AgentWatcher {
+  id: number;
+  name: string;
+  watch_type: 'log_file' | 'experiment' | 'periodic';
+  target: string;
+  trigger_pattern: string;
+  agent: string;
+  session_id: string;
+  prompt: string;
+  interval_s: number;
+  oneshot: number;
+  enabled: number;
+  last_checked_at: string;
+  last_triggered_at: string;
+}
 
 export function AgentsView() {
   const [configs, setConfigs] = useState<AgentConfig[]>([]);
@@ -12,16 +28,30 @@ export function AgentsView() {
   const [testPrompt, setTestPrompt] = useState('Reply with OK and your model role in one sentence.');
   const [testOut, setTestOut] = useState('');
   const [busy, setBusy] = useState(false);
+  const [watchers, setWatchers] = useState<AgentWatcher[]>([]);
+  const [wName, setWName] = useState('');
+  const [wType, setWType] = useState<'log_file' | 'experiment' | 'periodic'>('log_file');
+  const [wTarget, setWTarget] = useState('/tmp/rocm-cfg.log');
+  const [wPattern, setWPattern] = useState('error|failed|100%|Built target|complete');
+  const [wAgent, setWAgent] = useState('claude');
+  const [wSession, setWSession] = useState('default');
+  const [wInterval, setWInterval] = useState(60);
+  const [wOneshot, setWOneshot] = useState(false);
+  const [wPrompt, setWPrompt] = useState('Check the status/log and continue the next step if ready.');
 
   async function load() {
-    const data = await api<{
-      configs: AgentConfig[];
-      runs: AgentRun[];
-      cli_tools: Record<string, CliToolStatus>;
-    }>('/api/agents');
+    const [data, watcherRows] = await Promise.all([
+      api<{
+        configs: AgentConfig[];
+        runs: AgentRun[];
+        cli_tools: Record<string, CliToolStatus>;
+      }>('/api/agents'),
+      api<AgentWatcher[]>('/api/watchers').catch(() => []),
+    ]);
     setConfigs(data.configs);
     setRuns(data.runs);
     setTools(data.cli_tools);
+    setWatchers(watcherRows);
   }
 
   useEffect(() => {
@@ -73,8 +103,185 @@ export function AgentsView() {
     }
   }
 
+  async function createWatcher(e: React.FormEvent) {
+    e.preventDefault();
+    if (!wPrompt.trim()) return;
+    await api('/api/watchers', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: wName.trim() || `${wType} watch`,
+        watch_type: wType,
+        target: wTarget.trim(),
+        trigger_pattern: wPattern.trim(),
+        agent: wAgent,
+        session_id: wSession.trim() || 'default',
+        prompt: wPrompt.trim(),
+        interval_s: Number(wInterval) || 60,
+        oneshot: wOneshot,
+      }),
+    });
+    setWName('');
+    await load();
+  }
+
+  async function toggleWatcher(w: AgentWatcher) {
+    await api(`/api/watchers/${w.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled: w.enabled === 0 }),
+    });
+    await load();
+  }
+
+  async function triggerWatcher(id: number) {
+    await api(`/api/watchers/${id}/trigger`, { method: 'POST' });
+    await load();
+  }
+
+  async function removeWatcher(id: number) {
+    await api(`/api/watchers/${id}`, { method: 'DELETE' });
+    await load();
+  }
+
   return (
     <div className="space-y-4">
+      <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
+        <div>
+          <h3 className="flex items-center gap-2 text-sm font-medium text-zinc-200">
+            <Eye className="h-4 w-4 text-emerald-400" /> Watchers (Low-Token Watchdog)
+          </h3>
+          <p className="text-[11px] text-zinc-400 mt-0.5">
+            Checks logs, experiments, or timers in Python with zero tokens—only wakes the AI agent when triggered.
+          </p>
+        </div>
+
+        <form onSubmit={createWatcher} className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+          <input
+            value={wName}
+            onChange={(e) => setWName(e.target.value)}
+            placeholder="Watcher name (e.g. ROCm Build)"
+            className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+          />
+          <select
+            value={wType}
+            onChange={(e) => setWType(e.target.value as 'log_file' | 'experiment' | 'periodic')}
+            className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+          >
+            <option value="log_file">Watch Log File</option>
+            <option value="experiment">Watch Experiment</option>
+            <option value="periodic">Periodic Check-in</option>
+          </select>
+          <select
+            value={wAgent}
+            onChange={(e) => setWAgent(e.target.value)}
+            className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+          >
+            <option value="claude">Wake: claude</option>
+            <option value="agy">Wake: agy</option>
+            <option value="gemini">Wake: gemini</option>
+          </select>
+          <div className="flex items-center gap-2">
+            <input
+              type="number"
+              min={10}
+              value={wInterval}
+              onChange={(e) => setWInterval(Number(e.target.value))}
+              className="w-20 rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-zinc-100"
+              title="Check interval in seconds"
+            />
+            <span className="text-zinc-400">sec</span>
+            <label className="flex items-center gap-1 text-[11px] text-zinc-300 ml-auto">
+              <input type="checkbox" checked={wOneshot} onChange={(e) => setWOneshot(e.target.checked)} />
+              One-shot
+            </label>
+          </div>
+          {wType !== 'periodic' && (
+            <input
+              value={wTarget}
+              onChange={(e) => setWTarget(e.target.value)}
+              placeholder={wType === 'log_file' ? 'Log file path (e.g. /tmp/build.log)' : 'Experiment ID (or blank for any)'}
+              className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-zinc-100 sm:col-span-2"
+            />
+          )}
+          {wType === 'log_file' && (
+            <input
+              value={wPattern}
+              onChange={(e) => setWPattern(e.target.value)}
+              placeholder="Regex trigger pattern (optional)"
+              className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-zinc-100 sm:col-span-2"
+            />
+          )}
+          <input
+            value={wSession}
+            onChange={(e) => setWSession(e.target.value)}
+            placeholder="Chat session ID (default)"
+            className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-zinc-100"
+          />
+          <input
+            value={wPrompt}
+            onChange={(e) => setWPrompt(e.target.value)}
+            placeholder="Instruction for the agent when woken up..."
+            className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100 sm:col-span-2"
+          />
+          <button
+            type="submit"
+            className="rounded bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-500"
+          >
+            Add Watcher
+          </button>
+        </form>
+
+        {watchers.length > 0 && (
+          <div className="space-y-1.5 pt-1">
+            {watchers.map((w) => (
+              <div
+                key={w.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded border border-zinc-800 bg-zinc-950/60 px-3 py-2 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="font-medium text-zinc-200">{w.name}</span>
+                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                      {w.watch_type} · {w.interval_s}s{w.oneshot ? ' · oneshot' : ''}
+                    </span>
+                    <span className="font-mono text-[10px] text-emerald-400 uppercase">→ {w.agent} ({w.session_id})</span>
+                  </div>
+                  <div className="truncate text-[11px] text-zinc-400 mt-0.5">
+                    {w.target ? `${w.target} — ` : ''}{w.prompt}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => triggerWatcher(w.id)}
+                    className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[10px] text-zinc-200 hover:bg-zinc-800 inline-flex items-center gap-1"
+                    title="Wake agent now"
+                  >
+                    <Play className="h-2.5 w-2.5" /> Run
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => toggleWatcher(w)}
+                    className={`rounded px-2 py-1 text-[10px] ${
+                      w.enabled ? 'bg-emerald-500/15 text-emerald-300' : 'bg-zinc-800 text-zinc-400'
+                    }`}
+                  >
+                    {w.enabled ? 'Watching' : 'Paused'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => removeWatcher(w.id)}
+                    className="rounded p-1 text-zinc-500 hover:text-rose-400"
+                    title="Delete watcher"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
       <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
         <h3 className="flex items-center gap-2 text-sm font-medium text-zinc-200 mb-3">
           <Terminal className="h-4 w-4 text-emerald-400" /> Connected CLI Tools
@@ -185,6 +392,144 @@ export function AgentsView() {
           <pre className="rounded bg-zinc-950 p-2.5 text-[11px] font-mono text-zinc-300 whitespace-pre-wrap">{testOut}</pre>
         )}
       </form>
+
+      <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
+        <div>
+          <h3 className="flex items-center gap-2 text-sm font-medium text-zinc-200">
+            <Eye className="h-4 w-4 text-emerald-400" /> Watchers (Low-Token Watchdog)
+          </h3>
+          <p className="text-[11px] text-zinc-400 mt-0.5">
+            Checks logs, experiments, or timers in Python with zero tokens—only wakes the AI agent when triggered.
+          </p>
+        </div>
+
+        <form onSubmit={createWatcher} className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+          <input
+            value={wName}
+            onChange={(e) => setWName(e.target.value)}
+            placeholder="Watcher name (e.g. ROCm Build)"
+            className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+          />
+          <select
+            value={wType}
+            onChange={(e) => setWType(e.target.value as 'log_file' | 'experiment' | 'periodic')}
+            className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+          >
+            <option value="log_file">Watch Log File</option>
+            <option value="experiment">Watch Experiment</option>
+            <option value="periodic">Periodic Check-in</option>
+          </select>
+          <select
+            value={wAgent}
+            onChange={(e) => setWAgent(e.target.value)}
+            className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+          >
+            <option value="claude">Wake: claude</option>
+            <option value="agy">Wake: agy</option>
+            <option value="gemini">Wake: gemini</option>
+          </select>
+          <div className="flex items-center gap-2">
+            <input
+              type="number"
+              min={10}
+              value={wInterval}
+              onChange={(e) => setWInterval(Number(e.target.value))}
+              className="w-20 rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-zinc-100"
+              title="Check interval in seconds"
+            />
+            <span className="text-zinc-400">sec</span>
+            <label className="flex items-center gap-1 text-[11px] text-zinc-300 ml-auto">
+              <input type="checkbox" checked={wOneshot} onChange={(e) => setWOneshot(e.target.checked)} />
+              One-shot
+            </label>
+          </div>
+          {wType !== 'periodic' && (
+            <input
+              value={wTarget}
+              onChange={(e) => setWTarget(e.target.value)}
+              placeholder={wType === 'log_file' ? 'Log file path (e.g. /tmp/build.log)' : 'Experiment ID (or blank for any)'}
+              className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-zinc-100 sm:col-span-2"
+            />
+          )}
+          {wType === 'log_file' && (
+            <input
+              value={wPattern}
+              onChange={(e) => setWPattern(e.target.value)}
+              placeholder="Regex trigger pattern (optional)"
+              className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-zinc-100 sm:col-span-2"
+            />
+          )}
+          <input
+            value={wSession}
+            onChange={(e) => setWSession(e.target.value)}
+            placeholder="Chat session ID (default)"
+            className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-zinc-100"
+          />
+          <input
+            value={wPrompt}
+            onChange={(e) => setWPrompt(e.target.value)}
+            placeholder="Instruction for the agent when woken up..."
+            className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100 sm:col-span-2"
+          />
+          <button
+            type="submit"
+            className="rounded bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-500"
+          >
+            Add Watcher
+          </button>
+        </form>
+
+        {watchers.length > 0 && (
+          <div className="space-y-1.5 pt-1">
+            {watchers.map((w) => (
+              <div
+                key={w.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded border border-zinc-800 bg-zinc-950/60 px-3 py-2 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="font-medium text-zinc-200">{w.name}</span>
+                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                      {w.watch_type} · {w.interval_s}s{w.oneshot ? ' · oneshot' : ''}
+                    </span>
+                    <span className="font-mono text-[10px] text-emerald-400 uppercase">→ {w.agent} ({w.session_id})</span>
+                  </div>
+                  <div className="truncate text-[11px] text-zinc-400 mt-0.5">
+                    {w.target ? `${w.target} — ` : ''}{w.prompt}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => triggerWatcher(w.id)}
+                    className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[10px] text-zinc-200 hover:bg-zinc-800 inline-flex items-center gap-1"
+                    title="Wake agent now"
+                  >
+                    <Play className="h-2.5 w-2.5" /> Run
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => toggleWatcher(w)}
+                    className={`rounded px-2 py-1 text-[10px] ${
+                      w.enabled ? 'bg-emerald-500/15 text-emerald-300' : 'bg-zinc-800 text-zinc-400'
+                    }`}
+                  >
+                    {w.enabled ? 'Watching' : 'Paused'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => removeWatcher(w.id)}
+                    className="rounded p-1 text-zinc-500 hover:text-rose-400"
+                    title="Delete watcher"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
 
       <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
         <h3 className="text-sm font-medium text-zinc-200 mb-2">Recent Agent Activity</h3>

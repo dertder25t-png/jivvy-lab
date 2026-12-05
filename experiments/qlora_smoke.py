@@ -144,6 +144,8 @@ def train(args: argparse.Namespace, tasks: list[dict[str, str]]) -> dict[str, An
         os.environ["HF_HUB_OFFLINE"] = "1"
     # RX 6700 XT (gfx1031) needs to present itself as gfx1030; must be set before torch loads.
     os.environ.setdefault("HSA_OVERRIDE_GFX_VERSION", "10.3.0")
+    # transformers would otherwise try to fetch GPU kernels from the Hub, which fails offline.
+    os.environ["USE_HUB_KERNELS"] = "NO"
 
     import torch
     from peft import LoraConfig, get_peft_model

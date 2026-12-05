@@ -408,6 +408,34 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
     }
   }
 
+  async function continueInterrupted(targetAgent: AgentChoice, msgContent: string) {
+    if (busy) return;
+    setError('');
+    try {
+      const res = await api<{ job_id: string; user_message: ChatMessage }>('/api/chat/send-async', {
+        method: 'POST',
+        body: JSON.stringify({
+          content: `Continue where you left off. Previous partial response ended with:\n${msgContent.slice(-600)}`,
+          session_id: sessionId,
+          request_plan: false,
+          agent: targetAgent,
+          builder_agent: builderAgent,
+          permission_mode: permissionMode,
+          include_context: includeContext,
+          include_history: true,
+          model: agentModels[targetAgent] || null,
+          builder_model: agentModels[builderAgent] || null,
+          workflow_preset: workflow,
+        }),
+      });
+      setMessages((prev) => [...prev, res.user_message]);
+      attachStream(res.job_id, sessionId);
+      refreshActiveJobs().catch(() => {});
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
   async function cancelJob(jobId: string) {
     await api(`/api/chat/cancel/${jobId}`, { method: 'POST' }).catch(() => {});
     refreshActiveJobs().catch(() => {});
@@ -693,7 +721,21 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
                             </span>
                           )}
                         </div>
-                        <div className="opacity-80 group-hover:opacity-100 transition">
+                        <div className="flex items-center gap-1.5 opacity-80 group-hover:opacity-100 transition">
+                          {(meta.run_status === 'timeout' || meta.run_status === 'error') && !busy && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                continueInterrupted(
+                                  (m.sender === 'claude' || m.sender === 'gemini' ? m.sender : 'agy') as AgentChoice,
+                                  m.content
+                                )
+                              }
+                              className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-300 hover:bg-amber-500/20"
+                            >
+                              Continue
+                            </button>
+                          )}
                           <CopyButton text={m.content} />
                         </div>
                       </div>

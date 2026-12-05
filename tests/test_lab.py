@@ -630,4 +630,165 @@ def test_chat_job_steer_and_active_fields(monkeypatch):
         release.set()
 
 
+def test_stream_timeout_preserves_notice(monkeypatch):
+    import sys
+    from backend.app.services import cli_bridge
+
+    monkeypatch.setattr(cli_bridge, "_check_and_reset_budget", lambda agent: {"enabled": True, "cli_path": sys.executable, "permission_mode": "plan", "model_name": ""})
+    monkeypatch.setattr(cli_bridge, "resolve_cli", lambda agent: sys.executable)
+    monkeypatch.setattr(
+        cli_bridge,
+        "_build_cli_command",
+        lambda agent, cli_bin, full_prompt, eff_mode, model, stream=False, conversation_id=None: (
+            [sys.executable, "-c", "import time; print('{\"type\":\"text_delta\",\"text\":\"partial\"}', flush=True); time.sleep(2)"],
+            full_prompt,
+        ),
+    )
+
+    res = cli_bridge.invoke_cli_agent_stream(
+        "claude",
+        "Tester",
+        "hello",
+        include_context=False,
+        timeout_s=0.3,
+        heartbeat_interval_s=0.1,
+    )
+    assert res["status"] == "timeout"
+    assert "partial" in res["output"]
+    assert "timed out" in res["output"].lower()
+
+
+def test_watchers_crud_and_log_trigger(tmp_path):
+    from backend.app.services.watchdog import evaluate_watchers
+
+    log_file = tmp_path / "build.log"
+    log_file.write_text("configuring...\n")
+
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/watchers",
+            json={
+                "name": "Build Watch",
+                "watch_type": "log_file",
+                "target": str(log_file),
+                "trigger_pattern": "Built target",
+                "agent": "agy",
+                "session_id": "watch-sess",
+                "prompt": "Check build",
+                "interval_s": 10,
+                "oneshot": True,
+            },
+        )
+        assert created.status_code == 200
+        wid = created.json()["id"]
+
+        # First eval: no match yet
+        assert evaluate_watchers() == []
+
+        # Append matching line and force interval elapsed
+        log_file.write_text("configuring...\n[100%] Built target llama-server\n")
+        with db_session() as conn:
+            conn.execute("UPDATE agent_watchers SET last_checked_at = '2020-01-01T00:00:00+00:00' WHERE id = ?", (wid,))
+
+        fired = []
+        triggers = evaluate_watchers(on_trigger=lambda w, r: fired.append((w["id"], r)))
+        assert len(triggers) == 1
+        assert fired[0][0] == wid
+        assert "Built target" in fired[0][1]
+
+        # Oneshot should have disabled it
+        rows = client.get("/api/watchers").json()
+        match = [w for w in rows if w["id"] == wid][0]
+        assert match["enabled"] == 0
+        assert client.delete(f"/api/watchers/{wid}").status_code == 200
+
+
+def test_watcher_defers_when_busy_and_uses_auto_mode(tmp_path, monkeypatch):
+    from backend.app import main as main_mod
+    from backend.app.services.watchdog import evaluate_watchers
+
+    log_file = tmp_path / "train.log"
+    log_file.write_text("epoch 1\n")
+
+    launched: list[dict] = []
+
+    def fake_launch(**kwargs):
+        launched.append(kwargs)
+        return "job-test-1"
+
+    monkeypatch.setattr(main_mod, "_launch_chat_stream_job", fake_launch)
+
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/watchers",
+            json={
+                "name": "Busy Watch",
+                "watch_type": "log_file",
+                "target": str(log_file),
+                "trigger_pattern": "DONE",
+                "agent": "agy",
+                "session_id": "busy-sess",
+                "prompt": "Summarize run",
+                "interval_s": 10,
+                "oneshot": True,
+            },
+        )
+        assert created.status_code == 200
+        wid = created.json()["id"]
+
+        assert evaluate_watchers() == []
+
+        log_file.write_text("epoch 1\nDONE\n")
+        with db_session() as conn:
+            conn.execute("UPDATE agent_watchers SET last_checked_at = '2020-01-01T00:00:00+00:00' WHERE id = ?", (wid,))
+
+        # Simulate busy chat session
+        with main_mod.CHAT_JOBS_LOCK:
+            main_mod.CHAT_JOBS["busy-1"] = {"status": "running", "session_id": "busy-sess"}
+        try:
+            deferred = evaluate_watchers(on_trigger=main_mod._on_watcher_triggered)
+            assert deferred == []
+            assert launched == []
+            # Oneshot watcher must remain enabled so the alert is not lost
+            row = [w for w in client.get("/api/watchers").json() if w["id"] == wid][0]
+            assert row["enabled"] == 1
+        finally:
+            with main_mod.CHAT_JOBS_LOCK:
+                main_mod.CHAT_JOBS.pop("busy-1", None)
+
+        # Now chat is idle: retry should dispatch immediately with auto mode and disable oneshot
+        retried = evaluate_watchers(on_trigger=main_mod._on_watcher_triggered)
+        assert len(retried) == 1
+        assert len(launched) == 1
+        assert launched[0]["permission_mode"] == "auto"
+        assert launched[0]["session_id"] == "busy-sess"
+        row_after = [w for w in client.get("/api/watchers").json() if w["id"] == wid][0]
+        assert row_after["enabled"] == 0
+        assert client.delete(f"/api/watchers/{wid}").status_code == 200
+
+
+def test_restart_safety_endpoint():
+    from backend.app import main as main_mod
+
+    with TestClient(app) as client:
+        res = client.get("/api/system/restart-safety")
+        assert res.status_code == 200
+        data = res.json()
+        assert data["safe_to_restart"] is True
+        assert data["active_chat_jobs"] == 0
+        assert data["running_experiments"] == 0
+
+        with main_mod.CHAT_JOBS_LOCK:
+            main_mod.CHAT_JOBS["job-rs-1"] = {"status": "running", "session_id": "default"}
+        try:
+            busy = client.get("/api/system/restart-safety").json()
+            assert busy["safe_to_restart"] is False
+            assert busy["active_chat_jobs"] == 1
+            assert any("active chat job" in r for r in busy["reasons"])
+        finally:
+            with main_mod.CHAT_JOBS_LOCK:
+                main_mod.CHAT_JOBS.pop("job-rs-1", None)
+
+
+
 

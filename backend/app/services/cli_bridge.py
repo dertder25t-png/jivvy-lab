@@ -469,13 +469,14 @@ def invoke_cli_agent_stream(
     prompt: str,
     include_context: bool = True,
     permission_mode: str | None = None,
-    timeout_s: int = 300,
+    timeout_s: int = 1800,
     model_override: str | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     cancel_event: threading.Event | None = None,
     conversation_id: str | None = None,
     heartbeat_interval_s: float = 15.0,
     stall_threshold_s: float = 45.0,
+    stall_timeout_s: int = 300,
 ) -> dict[str, Any]:
     """Stream live events from gemini, claude, or agy CLI via Popen with periodic heartbeats."""
     _sanitize_prompt(prompt)
@@ -549,6 +550,11 @@ def invoke_cli_agent_stream(
                 proc.terminate()
                 status = "timeout"
                 break
+            if stall_timeout_s > 0 and (now - last_activity_at) > stall_timeout_s:
+                proc.terminate()
+                status = "timeout"
+                raw_logs.append(f"Stalled with no output for {stall_timeout_s}s")
+                break
             try:
                 line = line_queue.get(timeout=poll_s)
             except queue.Empty:
@@ -611,7 +617,8 @@ def invoke_cli_agent_stream(
     if status == "cancelled":
         output_text = output_text or f"[{agent.upper()} run cancelled by user]"
     elif status == "timeout":
-        output_text = output_text or f"{agent} CLI timed out after {timeout_s}s"
+        timeout_note = f"[{agent.upper()} stopped: timed out after {int(time.monotonic() - t0)}s — click Continue or send a follow-up to resume]"
+        output_text = f"{output_text}\n\n{timeout_note}".strip() if output_text else timeout_note
     elif status == "error" and not output_text:
         output_text = f"{agent} CLI failed"
 

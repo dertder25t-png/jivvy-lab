@@ -20,11 +20,18 @@ systemctl --user reset-failed sc-gen 2>/dev/null || true
 # A systemd --user unit does not inherit the caller's environment, so the HSA override is passed explicitly.
 HSA=()
 [ -n "${HSA_OVERRIDE_GFX_VERSION:-}" ] && HSA=(--setenv=HSA_OVERRIDE_GFX_VERSION="$HSA_OVERRIDE_GFX_VERSION")
+SERVER="${LLAMA_SERVER:-./llama.cpp/build/bin/llama-server}"
+# Load the shared libraries next to the binary: a build made before the project moved still has the old path baked in.
+LIBS="$(cd "$(dirname "$SERVER")" && pwd)"
+# ROCm: context checkpoints (GPU -> host copies during prompt processing) cut prompt speed ~5x on the RX 6700 XT
+# (67 -> 300-440 t/s, measured 2026-12-04). Turn them off for ROCm only. Override with ROCM_CTXCP=<n>.
+ROCM=()
+[[ "${DEVICE:-Vulkan1}" == ROCm* ]] && ROCM=(-ctxcp "${ROCM_CTXCP:-0}")
 systemd-run --user --quiet --collect --unit=sc-gen --slice=streamcoder.slice \
   -p MemoryMax="$MEM" -p MemorySwapMax=0 -p TasksMax=256 -p RuntimeMaxSec=12h \
-  --working-directory="$PWD" "${HSA[@]}" \
-  "${LLAMA_SERVER:-./llama.cpp/build/bin/llama-server}" -m "models/$FILE" -lm dio \
-  -cram "${CRAM:-512}" --device "${DEVICE:-Vulkan1}" -ngl 99 -c "${CTX:-8192}" -fa on --port 8080 ${EXTRA:-}
+  --working-directory="$PWD" "${HSA[@]}" --setenv=LD_LIBRARY_PATH="$LIBS" \
+  "$SERVER" -m "models/$FILE" -lm dio \
+  -cram "${CRAM:-512}" --device "${DEVICE:-Vulkan1}" -ngl 99 -c "${CTX:-8192}" -fa on --port 8080 "${ROCM[@]}" ${EXTRA:-}
 for i in $(seq 1 180); do
   if curl -sf http://127.0.0.1:8080/health >/dev/null; then echo "sc-gen up ($FILE, cap $MEM)"; exit 0; fi
   systemctl --user is-active --quiet sc-gen || { echo "sc-gen died:"; journalctl --user -u sc-gen -n 15 --no-pager; exit 1; }

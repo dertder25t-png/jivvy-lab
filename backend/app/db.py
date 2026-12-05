@@ -119,6 +119,24 @@ CREATE TABLE IF NOT EXISTS watchdog_events (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS agent_watchers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    watch_type TEXT NOT NULL DEFAULT 'periodic',
+    target TEXT NOT NULL DEFAULT '',
+    trigger_pattern TEXT NOT NULL DEFAULT '',
+    agent TEXT NOT NULL DEFAULT 'agy',
+    session_id TEXT NOT NULL DEFAULT 'default',
+    prompt TEXT NOT NULL,
+    interval_s INTEGER NOT NULL DEFAULT 60,
+    oneshot INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_state TEXT NOT NULL DEFAULT '',
+    last_checked_at TEXT NOT NULL DEFAULT '',
+    last_triggered_at TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS dev_annotations (
     commit_hash TEXT PRIMARY KEY,
     experiment_id INTEGER,

@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import threading
+from collections.abc import Callable
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from ..config import RESOURCE_MODES
@@ -93,6 +97,140 @@ def run_watchdog_check() -> dict[str, Any]:
     return {"checked_at": utc_now(), "actions": actions, "cpu_temp": cpu_temp, "gpu_temp": gpu_temp}
 
 
+def _parse_iso(ts: str) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts)
+    except Exception:
+        return None
+
+
+_EVALUATE_LOCK = threading.Lock()
+
+
+def evaluate_watchers(
+    on_trigger: Callable[[dict[str, Any], str], Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Evaluate enabled agent_watchers deterministically (0 tokens) and invoke callback when triggered."""
+    with _EVALUATE_LOCK:
+        return _evaluate_watchers_locked(on_trigger=on_trigger)
+
+
+def _evaluate_watchers_locked(
+    on_trigger: Callable[[dict[str, Any], str], Any] | None = None,
+) -> list[dict[str, Any]]:
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    triggered: list[dict[str, Any]] = []
+
+    with db_session() as conn:
+        watchers = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM agent_watchers WHERE enabled = 1 ORDER BY id ASC").fetchall()
+        ]
+
+    for w in watchers:
+        last_checked = _parse_iso(w.get("last_checked_at") or "")
+        interval = max(10, int(w.get("interval_s") or 60))
+        if last_checked and (now - last_checked).total_seconds() < interval:
+            continue
+
+        wtype = w.get("watch_type") or "periodic"
+        target = (w.get("target") or "").strip()
+        pattern = (w.get("trigger_pattern") or "").strip()
+        last_state = w.get("last_state") or ""
+        new_state = last_state
+        reason = ""
+
+        if wtype == "log_file" and target:
+            p = Path(target)
+            if p.exists() and p.is_file():
+                try:
+                    size = p.stat().st_size
+                    prev_size = int(last_state) if last_state.isdigit() else 0
+                    tail = p.read_text(errors="replace")[-4000:]
+                    new_state = str(size)
+                    if pattern:
+                        if size != prev_size and re.search(pattern, tail, re.IGNORECASE | re.MULTILINE):
+                            reason = f"Log `{target}` matched pattern `{pattern}` (size={size}B):\n```\n{tail[-1500:]}\n```"
+                    elif size != prev_size:
+                        reason = f"Log `{target}` updated ({prev_size}B -> {size}B):\n```\n{tail[-1500:]}\n```"
+                except Exception as exc:
+                    reason = f"Failed reading watched log `{target}`: {exc}"
+        elif wtype == "experiment":
+            with db_session() as conn:
+                if target.isdigit():
+                    rows = conn.execute(
+                        "SELECT id, title, status FROM experiments WHERE id = ?", (int(target),)
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT id, title, status FROM experiments ORDER BY id DESC LIMIT 5"
+                    ).fetchall()
+            sig = ";".join(f"{r['id']}:{r['status']}" for r in rows)
+            new_state = sig
+            if last_state and sig != last_state:
+                changed = [
+                    f"#{r['id']} ({r['title']}) -> {r['status']}"
+                    for r in rows
+                    if f"{r['id']}:{r['status']}" not in last_state.split(";")
+                ]
+                if changed:
+                    reason = "Experiment status changed: " + ", ".join(changed)
+        else:
+            # periodic check-in
+            last_trig = _parse_iso(w.get("last_triggered_at") or "")
+            if not last_trig or (now - last_trig).total_seconds() >= interval:
+                snap = get_telemetry_snapshot()
+                temps = snap.get("temps", {})
+                with db_session() as conn:
+                    running = conn.execute(
+                        "SELECT id, title, status FROM experiments WHERE status = 'running'"
+                    ).fetchall()
+                    alerts = conn.execute(
+                        "SELECT severity, event_type, message FROM watchdog_events WHERE resolved = 0 ORDER BY id DESC LIMIT 3"
+                    ).fetchall()
+                exp_str = ", ".join(f"#{r['id']} {r['title']}" for r in running) or "none"
+                alert_str = "; ".join(f"[{a['severity']}] {a['message']}" for a in alerts) or "none"
+                reason = (
+                    f"Periodic check-in ({interval}s): Temps={temps}, "
+                    f"Running experiments={exp_str}, Unresolved alerts={alert_str}"
+                )
+
+        if reason:
+            dispatched = True
+            if on_trigger:
+                try:
+                    dispatched = on_trigger(w, reason) is not False
+                except Exception:
+                    dispatched = False
+            if dispatched:
+                with db_session() as conn:
+                    conn.execute(
+                        "UPDATE agent_watchers SET last_state = ?, last_checked_at = ?, last_triggered_at = ?, enabled = CASE WHEN oneshot = 1 THEN 0 ELSE enabled END WHERE id = ?",
+                        (new_state, now_iso, now_iso, w["id"]),
+                    )
+                record_watchdog_event("info", "watcher_triggered", f"Watcher '{w['name']}' triggered", reason[:240])
+                triggered.append({"watcher": w, "reason": reason})
+        else:
+            with db_session() as conn:
+                conn.execute(
+                    "UPDATE agent_watchers SET last_state = ?, last_checked_at = ? WHERE id = ?",
+                    (new_state, now_iso, w["id"]),
+                )
+
+    return triggered
+
+
+_WATCHER_CALLBACK: Callable[[dict[str, Any], str], Any] | None = None
+
+
+def set_watcher_callback(cb: Callable[[dict[str, Any], str], Any] | None) -> None:
+    global _WATCHER_CALLBACK
+    _WATCHER_CALLBACK = cb
+
+
 async def watchdog_loop(stop_event: asyncio.Event) -> None:
     while not stop_event.is_set():
         try:
@@ -103,6 +241,8 @@ async def watchdog_loop(stop_event: asyncio.Event) -> None:
                 mode = json.loads(mode_row["value_json"]) if mode_row else "research"
             interval = float(RESOURCE_MODES.get(mode, RESOURCE_MODES["research"])["watchdog_interval_s"])
             run_watchdog_check()
+            if RESOURCE_MODES.get(mode, {}).get("allow_cloud_agents", True):
+                evaluate_watchers(on_trigger=_WATCHER_CALLBACK)
         except Exception:
             interval = 10.0
         try:

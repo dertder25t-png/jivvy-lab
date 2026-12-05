@@ -1,0 +1,21 @@
+{
+  "id": 40,
+  "title": "[StreamCoder] T2 Vulkan cond-think768, 25-task slice (rerun of #38, idle GPU)",
+  "script_path": "experiments/streamcoder_runner.py",
+  "args": [
+    "--label",
+    "vulkan-cond-think768-slice25-rerun",
+    "--mode",
+    "cond-think768",
+    "--backend",
+    "vulkan",
+    "--slice",
+    "25"
+  ],
+  "spec": {},
+  "compute_budget_s": 3600,
+  "spec_hash": "05160e972ed8bbdcf04ac923bb5394cb2c92448515ade7c76332e641e8f4e8a5",
+  "benchmark_hash": "667bdc5fc03d356c606f7edc46649bc29fbe8ea4042a946a0aa1043cbbdc936d",
+  "approved_by": "claude-for-user",
+  "locked_at": "2026-12-05T02:40:49.826790+00:00"
+}
