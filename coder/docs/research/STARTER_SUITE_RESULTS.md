@@ -2,6 +2,16 @@
 
 Status on 2026-12-04: ROCm works. Test 1 has a 25-task slice (#39). Test 2 (cond-think768) has a 25-task Vulkan slice (#40). A same-code Vulkan plain control (#41) shows today's runs are slow even without code or mode differences. Test 3 (QLoRA) passed Step 1, is rehearsed on a small model and is waiting on the Gemma weights. No 100-task run yet.
 
+## Overnight run (2026-12-04/05): experiments #42-#44
+Full details: [OVERNIGHT_LAB_REPORT.md](OVERNIGHT_LAB_REPORT.md). This section supersedes the older status line, "No 100-task run yet" and "waiting on the Gemma weights" below.
+
+| Run | Result | Verdict |
+|---|---|---|
+| #42 Vulkan plain, 25 tasks | 16/25, 15.59 s model time, 54.6 tok/s | **Go.** Same tasks passed as #32, #40, #41; the evening slowdown did not repeat (cause not proven) |
+| #43 Vulkan plain, 100 tasks | 63/100, 14.99 s model time, 57.7 tok/s | **Go.** New baseline; identical pass set to 2026-12-02 (#32) |
+| #44 QLoRA Run A, gemma-4-12B-it | Host out of memory while loading weights; 0 training steps | **No-Go.** Needs a reboot and a memory fix before retrying |
+| QLoRA Run B (cancel gate) | Not run | **Not tested** |
+
 ## ROCm fixes (made 2026-12-04, before #39)
 1. Slow prompt reading: ROCm servers get `-ctxcp 0` from `setup/gen_server.sh`; Vulkan is unaffected. With MTP on, prompt reading went from 57-73 to 285-443 tok/s (Vulkan 324-354). Writing: ROCm about 35 tok/s, Vulkan 38-46. Trade-off: a new request cannot reuse a prompt shared with the previous one.
 2. Flash-attention crash: patched in `llama.cpp/ggml/src/ggml-cuda/fattn-common.cuh`. Keep `-fa off` on ROCm anyway (24 tok/s prompt reading with it on).
