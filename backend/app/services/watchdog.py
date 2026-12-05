@@ -14,6 +14,7 @@ from typing import Any
 from ..config import RESOURCE_MODES
 from ..db import db_session, utc_now
 from .controller import cancel_experiment, pause_experiment, start_experiment
+from .keep_awake import set_keep_awake
 from .hardware import get_telemetry_snapshot, run_egpu_recover
 
 
@@ -382,6 +383,16 @@ def set_watcher_callback(cb: Callable[[dict[str, Any], str], Any] | None) -> Non
     _WATCHER_CALLBACK = cb
 
 
+def _lab_is_busy() -> bool:
+    from ..routes.chat import CHAT_JOBS, CHAT_JOBS_LOCK
+
+    with CHAT_JOBS_LOCK:
+        if any(j["status"] == "running" for j in CHAT_JOBS.values()):
+            return True
+    with db_session() as conn:
+        return conn.execute("SELECT 1 FROM experiments WHERE status = 'running' LIMIT 1").fetchone() is not None
+
+
 async def watchdog_loop(stop_event: asyncio.Event) -> None:
     while not stop_event.is_set():
         try:
@@ -392,6 +403,7 @@ async def watchdog_loop(stop_event: asyncio.Event) -> None:
                 mode = json.loads(mode_row["value_json"]) if mode_row else "research"
             interval = float(RESOURCE_MODES.get(mode, RESOURCE_MODES["research"])["watchdog_interval_s"])
             run_watchdog_check()
+            set_keep_awake(_lab_is_busy())
             if RESOURCE_MODES.get(mode, {}).get("allow_cloud_agents", True):
                 evaluate_watchers(on_trigger=_WATCHER_CALLBACK)
         except Exception:
@@ -400,3 +412,4 @@ async def watchdog_loop(stop_event: asyncio.Event) -> None:
             await asyncio.wait_for(stop_event.wait(), timeout=interval)
         except asyncio.TimeoutError:
             continue
+    set_keep_awake(False)

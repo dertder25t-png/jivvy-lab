@@ -104,3 +104,8 @@ DEFAULT_AGENT_CONFIGS: list[dict[str, Any]] = [
         "cli_path": "/home/caleb/.local/bin/agy",
     },
 ]
+
+# Chat agent turn limits. Overnight benchmarks often run for over an hour, so a turn may stay open for 12 h.
+# The silence limit must stay above the Claude CLI's 600 s maximum for one foreground command.
+CHAT_TURN_TIMEOUT_S = int(os.environ.get("JIVVY_CHAT_TURN_TIMEOUT_S", str(12 * 3600)))
+CHAT_STALL_TIMEOUT_S = int(os.environ.get("JIVVY_CHAT_STALL_TIMEOUT_S", "1200"))

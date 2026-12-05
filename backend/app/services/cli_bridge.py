@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from ..config import AGENT_ADD_DIRS, CODER_DIR, HIDDEN_EVALS_DIR, LOGS_DIR, RESOURCE_MODES, ROOT_DIR, SHARED_STATE_PATH
+from ..config import AGENT_ADD_DIRS, CHAT_STALL_TIMEOUT_S, CHAT_TURN_TIMEOUT_S, CODER_DIR, HIDDEN_EVALS_DIR, LOGS_DIR, RESOURCE_MODES, ROOT_DIR, SHARED_STATE_PATH
 from ..db import db_session, utc_now
 
 
@@ -63,6 +63,9 @@ def build_compact_context() -> str:
             "  * Telemetry & eGPU: GET /api/telemetry | POST /api/hardware/egpu-recover\n"
             "  * Experiments: GET/POST /api/experiments | POST /api/experiments/{id}/approve|start|pause|cancel\n"
             "  * Watchers (wake-ups): GET/POST /api/watchers | PATCH/DELETE /api/watchers/{id}\n"
+            f"- Chat turn limits: {CHAT_TURN_TIMEOUT_S // 3600} h per turn, {CHAT_STALL_TIMEOUT_S // 60} min without output. "
+            "You may wait for long runs inside one turn (foreground checks of up to 10 min each); "
+            "watchers use fewer tokens. Restarting the Lab or editing backend/ ends the turn.\n"
             "  * Watchdog alerts: GET /api/watchdog | POST /api/watchdog/check | POST /api/watchdog/resolve/{id}\n"
             "  * Research memory: GET/POST /api/memory"
         )
@@ -735,17 +738,19 @@ def invoke_cli_agent_stream(
     prompt: str,
     include_context: bool = True,
     permission_mode: str | None = None,
-    timeout_s: int = 1800,
+    timeout_s: int | None = None,
     model_override: str | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     cancel_event: threading.Event | None = None,
     conversation_id: str | None = None,
     heartbeat_interval_s: float = 15.0,
     stall_threshold_s: float = 45.0,
-    stall_timeout_s: int = 300,
+    stall_timeout_s: int | None = None,
     effort: str | None = None,
 ) -> dict[str, Any]:
     """Stream live events from gemini, claude, or agy CLI via Popen with periodic heartbeats."""
+    timeout_s = CHAT_TURN_TIMEOUT_S if timeout_s is None else timeout_s
+    stall_timeout_s = CHAT_STALL_TIMEOUT_S if stall_timeout_s is None else stall_timeout_s
     _sanitize_prompt(prompt)
     cfg = _check_and_reset_budget(agent)
     cli_bin = resolve_cli(agent) or cfg.get("cli_path")

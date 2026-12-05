@@ -1121,11 +1121,34 @@ def test_telemetry_sse_and_context_budget_endpoints() -> None:
         assert compact.json()["compacted"] is True
 
 
+def test_chat_turn_limits_allow_long_runs(monkeypatch):
+    import sys
+    from backend.app import config
+    from backend.app.services import cli_bridge
+
+    assert config.CHAT_TURN_TIMEOUT_S >= 6 * 3600
+    assert config.CHAT_STALL_TIMEOUT_S > 600
+
+    monkeypatch.setattr(cli_bridge, "CHAT_TURN_TIMEOUT_S", 1)
+    monkeypatch.setattr(cli_bridge, "resolve_cli", lambda agent: sys.executable)
+    monkeypatch.setattr(
+        cli_bridge,
+        "_build_cli_command",
+        lambda agent, cli_bin, full_prompt, eff_mode, model, stream=False, conversation_id=None: (
+            [sys.executable, "-c", "import time; time.sleep(5)"], full_prompt,
+        ),
+    )
+    res = cli_bridge.invoke_cli_agent_stream("agy", "Tester", "hello", include_context=False)
+    assert res["status"] == "timeout"
 
 
+def test_keep_awake_holds_and_releases(monkeypatch):
+    from backend.app.services import keep_awake
 
-
-
-
-
-
+    monkeypatch.setattr(keep_awake.shutil, "which", lambda name: "/usr/bin/env")
+    real = keep_awake.subprocess.Popen
+    monkeypatch.setattr(keep_awake.subprocess, "Popen", lambda cmd, **kw: real(["sleep", "30"], **kw))
+    keep_awake.set_keep_awake(True)
+    assert keep_awake.is_active()
+    keep_awake.set_keep_awake(False)
+    assert not keep_awake.is_active()
