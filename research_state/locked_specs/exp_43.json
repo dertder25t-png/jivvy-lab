@@ -1,0 +1,19 @@
+{
+  "id": 43,
+  "title": "[StreamCoder] P2 Vulkan plain full 100-task baseline (overnight)",
+  "script_path": "experiments/streamcoder_runner.py",
+  "args": [
+    "--label",
+    "overnight-p2-vulkan-plain-full100",
+    "--mode",
+    "plain",
+    "--backend",
+    "vulkan"
+  ],
+  "spec": {},
+  "compute_budget_s": 7200,
+  "spec_hash": "f42a85abc83ea018fdb651b0bee567516b426968a29c867d800105bf05584887",
+  "benchmark_hash": "667bdc5fc03d356c606f7edc46649bc29fbe8ea4042a946a0aa1043cbbdc936d",
+  "approved_by": "claude-for-user",
+  "locked_at": "2026-12-05T05:40:18.953677+00:00"
+}
