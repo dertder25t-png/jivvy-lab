@@ -73,7 +73,7 @@ RESOURCE_MODES: dict[str, dict[str, Any]] = {
         "watchdog_interval_s": 5.0,
         "max_concurrent_experiments": 1,
         "allow_egpu": True,
-        "allow_cloud_agents": False,
+        "allow_cloud_agents": True,
         "nice_level": 5,
     },
 }

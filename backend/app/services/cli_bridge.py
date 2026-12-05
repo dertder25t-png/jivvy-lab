@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -11,7 +12,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from ..config import AGENT_ADD_DIRS, HIDDEN_EVALS_DIR, RESOURCE_MODES, ROOT_DIR, SHARED_STATE_PATH
+from ..config import AGENT_ADD_DIRS, CODER_DIR, HIDDEN_EVALS_DIR, RESOURCE_MODES, ROOT_DIR, SHARED_STATE_PATH
 from ..db import db_session, utc_now
 
 
@@ -52,21 +53,152 @@ def discover_cli_tools() -> dict[str, dict[str, Any]]:
 
 
 def build_compact_context() -> str:
-    """Retrieve compact research summaries instead of full conversation histories."""
-    parts: list[str] = []
+    """Retrieve compact research summaries, environment guide, and live lab/alert state."""
+    parts: list[str] = [
+        (
+            "LAB_ENVIRONMENT:\n"
+            f"- App: Jivvy AI Research Lab (workspace={ROOT_DIR}, coder_dir={CODER_DIR}, api=http://127.0.0.1:8420)\n"
+            "- Self-service local APIs (usable via curl in autonomous/overnight runs):\n"
+            "  * Telemetry & eGPU: GET /api/telemetry | POST /api/hardware/egpu-recover\n"
+            "  * Experiments: GET/POST /api/experiments | POST /api/experiments/{id}/approve|start|pause|cancel\n"
+            "  * Watchers (wake-ups): GET/POST /api/watchers | PATCH/DELETE /api/watchers/{id}\n"
+            "  * Watchdog alerts: GET /api/watchdog | POST /api/watchdog/check | POST /api/watchdog/resolve/{id}\n"
+            "  * Research memory: GET/POST /api/memory"
+        )
+    ]
     if SHARED_STATE_PATH.exists():
         parts.append(f"SHARED_STATE:\n{SHARED_STATE_PATH.read_text()[:2500]}")
     with db_session() as conn:
+        mode_row = conn.execute("SELECT value_json FROM lab_settings WHERE key='resource_mode'").fetchone()
+        mode = json.loads(mode_row["value_json"]) if mode_row else "research"
+        running_exps = conn.execute(
+            "SELECT id, title, status, use_egpu FROM experiments WHERE status IN ('running', 'queued') ORDER BY id DESC LIMIT 6"
+        ).fetchall()
+        alerts = conn.execute(
+            "SELECT id, severity, event_type, message FROM watchdog_events WHERE resolved = 0 ORDER BY id DESC LIMIT 6"
+        ).fetchall()
+        watchers = conn.execute(
+            "SELECT id, name, watch_type, target, interval_s FROM agent_watchers WHERE enabled = 1 ORDER BY id DESC LIMIT 6"
+        ).fetchall()
         memories = conn.execute(
             "SELECT category, title, summary, status FROM research_memory ORDER BY id DESC LIMIT 8"
         ).fetchall()
-        if memories:
-            lines = [
-                f"- [{m['category']}|{m['status']}] {m['title']}: {m['summary'][:180]}"
-                for m in memories
-            ]
-            parts.append("RECENT_MEMORY:\n" + "\n".join(lines))
+
+    live_lines = [f"- resource_mode: {mode}"]
+    if running_exps:
+        exp_txt = ", ".join(f"#{e['id']} [{e['status']}] {e['title'][:50]}" for e in running_exps)
+        live_lines.append(f"- active_or_queued_experiments: {exp_txt}")
+    if alerts:
+        alert_txt = "; ".join(f"#{a['id']} [{a['severity']}/{a['event_type']}] {a['message'][:90]}" for a in alerts)
+        live_lines.append(f"- unresolved_watchdog_alerts: {alert_txt}")
+    else:
+        live_lines.append("- unresolved_watchdog_alerts: none")
+    if watchers:
+        w_txt = ", ".join(f"#{w['id']} {w['name']} ({w['watch_type']}, {w['interval_s']}s)" for w in watchers)
+        live_lines.append(f"- enabled_watchers: {w_txt}")
+    parts.append("LIVE_LAB_STATE:\n" + "\n".join(live_lines))
+
+    if memories:
+        lines = [
+            f"- [{m['category']}|{m['status']}] {m['title']}: {m['summary'][:180]}"
+            for m in memories
+        ]
+        parts.append("RECENT_MEMORY:\n" + "\n".join(lines))
     return "\n\n".join(parts)
+
+
+def extract_target_paths(plan_text: str) -> list[str]:
+    """Deterministically extract existing workspace file paths referenced in a plan."""
+    candidates = re.findall(r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:py|ts|tsx|js|jsx|json|md|sh|yml|yaml|css)", plan_text)
+    seen: list[str] = []
+    for cand in candidates:
+        clean = cand.lstrip("./")
+        if clean in seen:
+            continue
+        p = (ROOT_DIR / clean).resolve()
+        if p.exists() and p.is_file() and HIDDEN_EVALS_DIR.resolve() not in p.parents:
+            seen.append(clean)
+        if len(seen) >= 12:
+            break
+    return seen
+
+
+def compact_plan_for_builder(plan_text: str, max_chars: int = 4500) -> str:
+    """Trim conversational fluff from an approved plan while keeping paths, code, and steps."""
+    text = (plan_text or "").strip()
+    if len(text) <= max_chars:
+        return text
+    lines = text.splitlines()
+    kept: list[str] = []
+    in_code = False
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("```"):
+            in_code = not in_code
+            kept.append(ln)
+            continue
+        if not in_code and s.startswith("|") and set(s.replace("|", "").replace("-", "").replace(":", "").strip()) == set():
+            continue
+        kept.append(ln)
+    trimmed = "\n".join(kept).strip()
+    if len(trimmed) > max_chars:
+        trimmed = trimmed[:max_chars] + "\n... [plan truncated; focus on target files and steps above]"
+    return trimmed
+
+
+def build_builder_context(plan_text: str) -> str:
+    """Zero-token targeted context pack for Implementation Engineer (no lab-API/memory bloat)."""
+    parts: list[str] = [f"WORKSPACE: {ROOT_DIR}"]
+    git_bin = resolve_cli("git")
+    if git_bin:
+        try:
+            st = subprocess.run([git_bin, "status", "--short"], cwd=str(ROOT_DIR), capture_output=True, text=True, timeout=5)
+            if st.returncode == 0 and st.stdout.strip():
+                parts.append("GIT_STATUS:\n" + "\n".join(st.stdout.strip().splitlines()[:15]))
+        except Exception:
+            pass
+    targets = extract_target_paths(plan_text)
+    if targets:
+        file_lines: list[str] = []
+        for rel in targets:
+            try:
+                line_cnt = sum(1 for _ in (ROOT_DIR / rel).open("r", errors="replace"))
+                file_lines.append(f"- {rel} ({line_cnt} lines)")
+            except Exception:
+                file_lines.append(f"- {rel}")
+        parts.append("TARGET_FILES:\n" + "\n".join(file_lines))
+    parts.append(
+        "TOKEN_EFFICIENCY_RULES:\n"
+        "- Read only the target files and line ranges needed; avoid broad repo scans.\n"
+        "- Reuse existing helpers and make minimal, focused edits.\n"
+        "- Run only the targeted test file(s) or build command.\n"
+        "- Keep the final summary concise (files changed + verification result)."
+    )
+    return "\n\n".join(parts)
+
+
+def build_resumed_pulse() -> str:
+    """Short live delta injected on resumed sessions when alerts or active runs exist."""
+    with db_session() as conn:
+        mode_row = conn.execute("SELECT value_json FROM lab_settings WHERE key='resource_mode'").fetchone()
+        mode = json.loads(mode_row["value_json"]) if mode_row else "research"
+        alerts = conn.execute(
+            "SELECT id, severity, event_type, message FROM watchdog_events WHERE resolved = 0 ORDER BY id DESC LIMIT 4"
+        ).fetchall()
+        running = conn.execute(
+            "SELECT id, title, status FROM experiments WHERE status = 'running' ORDER BY id DESC LIMIT 3"
+        ).fetchall()
+    if not alerts and not running:
+        return ""
+    lines = [f"[LIVE_LAB_PULSE mode={mode}]"]
+    if running:
+        lines.append("Running experiments: " + ", ".join(f"#{r['id']} {r['title']}" for r in running))
+    if alerts:
+        lines.append(
+            "Unresolved watchdog alerts: "
+            + "; ".join(f"#{a['id']} [{a['severity']}] {a['message'][:100]}" for a in alerts)
+        )
+    return "\n".join(lines)
 
 
 def _check_and_reset_budget(agent: str) -> dict[str, Any]:
@@ -149,11 +281,27 @@ def _extract_tokens_and_text(raw: str) -> tuple[str, int, int, str]:
 
 AGENT_MODEL_PRESETS: dict[str, list[dict[str, str]]] = {
     "agy": [
-        {"id": "", "label": "Default (CLI config)"},
-        {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro"},
-        {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash"},
-        {"id": "claude-sonnet-4", "label": "Claude Sonnet 4"},
-        {"id": "claude-opus-4", "label": "Claude Opus 4"},
+        {"id": "", "label": "Auto (AGY default)"},
+        {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"},
+        {"id": "gemini-4-neon-xhigh", "label": "Gemini 4 Neon (XHigh)"},
+        {"id": "gemini-4-neon-medium", "label": "Gemini 4 Neon (Medium)"},
+        {"id": "gemini-4-neon-low", "label": "Gemini 4 Neon (Low)"},
+        {"id": "gemini-4-carbon-medium", "label": "Gemini 4 Carbon (Medium)"},
+        {"id": "gemini-4-carbon-high", "label": "Gemini 4 Carbon (High)"},
+        {"id": "gemini-4-carbon-low", "label": "Gemini 4 Carbon (Low)"},
+        {"id": "gemini-4-hydrogen-high", "label": "Gemini 4 Hydrogen (High)"},
+        {"id": "gemini-4-hydrogen-xhigh", "label": "Gemini 4 Hydrogen (XHigh)"},
+        {"id": "gemini-4-hydrogen-medium", "label": "Gemini 4 Hydrogen (Medium)"},
+        {"id": "gemini-4-hydrogen-low", "label": "Gemini 4 Hydrogen (Low)"},
+        {"id": "gemini-pro-orchestrator-neon", "label": "Orchestrator (Neon)"},
+        {"id": "gemini-pro-orchestrator", "label": "Orchestrator (Carbon)"},
+        {"id": "gemini-pro-orchestrator-argon", "label": "Orchestrator (Argon)"},
+        {"id": "claude-opus-5-5-low", "label": "Claude Opus 5.5 (Low)"},
+        {"id": "claude-opus-5-5-medium", "label": "Claude Opus 5.5 (Medium)"},
+        {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)"},
+        {"id": "claude-sonnet-5-5-low", "label": "Claude Sonnet 5.5 (Low)"},
+        {"id": "claude-sonnet-5-5-medium", "label": "Claude Sonnet 5.5 (Medium)"},
+        {"id": "claude-sonnet-5-5-high", "label": "Claude Sonnet 5.5 (High)"},
     ],
     "claude": [
         {"id": "", "label": "Default (CLI config)"},
@@ -171,10 +319,52 @@ AGENT_MODEL_PRESETS: dict[str, list[dict[str, str]]] = {
     ],
 }
 
+_AGY_MODELS_CACHE: dict[str, Any] = {"ts": 0.0, "models": []}
+_AGY_MODELS_LOCK = threading.Lock()
 
-def get_agent_model_options() -> dict[str, list[dict[str, str]]]:
-    """Return available model presets per agent, including any configured model_name."""
+
+def discover_agy_models(force_refresh: bool = False) -> list[dict[str, str]]:
+    """Query `agy models` CLI for live available models, cached for 5 minutes with preset fallback."""
+    now = time.monotonic()
+    with _AGY_MODELS_LOCK:
+        if not force_refresh and _AGY_MODELS_CACHE["models"] and (now - _AGY_MODELS_CACHE["ts"]) < 300.0:
+            return [dict(m) for m in _AGY_MODELS_CACHE["models"]]
+
+    agy_bin = resolve_cli("agy")
+    parsed: list[dict[str, str]] = []
+    if agy_bin and Path(agy_bin).exists():
+        try:
+            proc = subprocess.run(
+                [agy_bin, "models"],
+                cwd=str(ROOT_DIR),
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                for raw_line in proc.stdout.splitlines():
+                    line = raw_line.strip().lstrip("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏").strip()
+                    if not line or line.lower().startswith("fetching"):
+                        continue
+                    parts = line.split(None, 1)
+                    if len(parts) == 2 and ("-" in parts[0] or parts[0].isalnum()):
+                        parsed.append({"id": parts[0].strip(), "label": parts[1].strip()})
+        except Exception:
+            parsed = []
+
+    if parsed:
+        full_list = [{"id": "", "label": "Auto (AGY default)"}, *parsed]
+        with _AGY_MODELS_LOCK:
+            _AGY_MODELS_CACHE["ts"] = now
+            _AGY_MODELS_CACHE["models"] = full_list
+        return [dict(m) for m in full_list]
+    return [dict(m) for m in AGENT_MODEL_PRESETS["agy"]]
+
+
+def get_agent_model_options(force_refresh: bool = False) -> dict[str, list[dict[str, str]]]:
+    """Return available model presets per agent, including live agy models and configured model_name."""
     options = {k: [dict(item) for item in v] for k, v in AGENT_MODEL_PRESETS.items()}
+    options["agy"] = discover_agy_models(force_refresh=force_refresh)
     with db_session() as conn:
         rows = conn.execute("SELECT agent, model_name FROM agent_configs").fetchall()
     for row in rows:
@@ -193,6 +383,7 @@ def _build_cli_command(
     model: str,
     stream: bool = False,
     conversation_id: str | None = None,
+    effort: str | None = None,
 ) -> tuple[list[str], str]:
     """Build the CLI command list and possibly adjusted prompt."""
     add_dir_args: list[str] = []
@@ -209,7 +400,8 @@ def _build_cli_command(
         if model:
             cmd.extend(["--model", model])
     elif agent == "claude":
-        cmd = [cli_bin, "-p", full_prompt, "--output-format", out_fmt, "--permission-mode", eff_mode]
+        claude_mode = "bypassPermissions" if eff_mode in ("auto", "bypassPermissions") else eff_mode
+        cmd = [cli_bin, "-p", full_prompt, "--output-format", out_fmt, "--permission-mode", claude_mode]
         if conv:
             cmd.extend(["--resume", conv])
         if stream:
@@ -229,6 +421,8 @@ def _build_cli_command(
             cmd.extend(["--conversation", conv])
         if model:
             cmd.extend(["--model", model])
+        if effort and effort in ("low", "medium", "high", "xhigh", "max"):
+            cmd.extend(["--effort", effort])
         cmd.extend(add_dir_args)
     else:
         raise ValueError(f"Unsupported agent: {agent}")
@@ -319,12 +513,16 @@ def parse_stream_event(line: str) -> list[dict[str, Any]]:
         usage = data.get("usage") or data.get("stats") or {}
         tokens_in = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0) if isinstance(usage, dict) else 0
         tokens_out = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0) if isinstance(usage, dict) else 0
+        cache_read = int(usage.get("cache_read_input_tokens") or 0) if isinstance(usage, dict) else 0
+        cache_create = int(usage.get("cache_creation_input_tokens") or 0) if isinstance(usage, dict) else 0
         extracted = data.get("result") or data.get("response") or data.get("text") or ""
         events.append({
             "type": "result",
             "text": str(extracted) if isinstance(extracted, str) else "",
             "tokens_in": tokens_in,
             "tokens_out": tokens_out,
+            "cache_read_tokens": cache_read,
+            "cache_creation_tokens": cache_create,
             "conversation_id": conv_id,
         })
         return events
@@ -356,14 +554,17 @@ def _record_agent_run(
     duration_ms: int,
     output_text: str,
     conv_id: str,
+    model: str = "",
+    cache_read_tokens: int = 0,
+    cache_creation_tokens: int = 0,
 ) -> int:
     total_tokens = tokens_in + tokens_out
     with db_session() as conn:
         cur = conn.execute(
             """
             INSERT INTO agent_runs
-            (agent, role, prompt_summary, status, tokens_in, tokens_out, duration_ms, output_summary, conversation_id, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (agent, role, prompt_summary, status, tokens_in, tokens_out, duration_ms, output_summary, conversation_id, model, cache_read_tokens, cache_creation_tokens, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 agent,
@@ -375,6 +576,9 @@ def _record_agent_run(
                 duration_ms,
                 output_text[:1000],
                 conv_id,
+                model,
+                cache_read_tokens,
+                cache_creation_tokens,
                 utc_now(),
             ),
         )
@@ -403,10 +607,15 @@ def invoke_cli_agent(
         raise RuntimeError(f"CLI binary for '{agent}' not found.")
 
     full_prompt = prompt
-    if include_context and not conversation_id:
-        ctx = build_compact_context()
-        if ctx:
-            full_prompt = f"{ctx}\n\nTASK ({role}):\n{prompt}"
+    if include_context:
+        if not conversation_id:
+            ctx = build_compact_context()
+            if ctx:
+                full_prompt = f"{ctx}\n\nTASK ({role}):\n{prompt}"
+        else:
+            pulse = build_resumed_pulse()
+            if pulse:
+                full_prompt = f"{pulse}\n\n{prompt}"
 
     eff_mode = permission_mode or cfg.get("permission_mode") or "plan"
     model = (model_override if model_override is not None else cfg.get("model_name")) or ""
@@ -447,7 +656,9 @@ def invoke_cli_agent(
         output_text = str(exc)
 
     duration_ms = int((time.monotonic() - t0) * 1000)
-    run_id = _record_agent_run(agent, role, prompt, status, tokens_in, tokens_out, duration_ms, output_text, conv_id)
+    run_id = _record_agent_run(
+        agent, role, prompt, status, tokens_in, tokens_out, duration_ms, output_text, conv_id, model=model or "default"
+    )
 
     return {
         "run_id": run_id,
@@ -477,6 +688,7 @@ def invoke_cli_agent_stream(
     heartbeat_interval_s: float = 15.0,
     stall_threshold_s: float = 45.0,
     stall_timeout_s: int = 300,
+    effort: str | None = None,
 ) -> dict[str, Any]:
     """Stream live events from gemini, claude, or agy CLI via Popen with periodic heartbeats."""
     _sanitize_prompt(prompt)
@@ -486,16 +698,26 @@ def invoke_cli_agent_stream(
         raise RuntimeError(f"CLI binary for '{agent}' not found.")
 
     full_prompt = prompt
-    if include_context and not conversation_id:
-        ctx = build_compact_context()
-        if ctx:
-            full_prompt = f"{ctx}\n\nTASK ({role}):\n{prompt}"
+    if include_context:
+        if not conversation_id:
+            ctx = build_compact_context()
+            if ctx:
+                full_prompt = f"{ctx}\n\nTASK ({role}):\n{prompt}"
+        else:
+            pulse = build_resumed_pulse()
+            if pulse:
+                full_prompt = f"{pulse}\n\n{prompt}"
 
     eff_mode = permission_mode or cfg.get("permission_mode") or "plan"
     model = (model_override if model_override is not None else cfg.get("model_name")) or ""
-    cmd, full_prompt = _build_cli_command(
-        agent, cli_bin, full_prompt, eff_mode, model, stream=True, conversation_id=conversation_id
-    )
+    if effort:
+        cmd, full_prompt = _build_cli_command(
+            agent, cli_bin, full_prompt, eff_mode, model, stream=True, conversation_id=conversation_id, effort=effort
+        )
+    else:
+        cmd, full_prompt = _build_cli_command(
+            agent, cli_bin, full_prompt, eff_mode, model, stream=True, conversation_id=conversation_id
+        )
 
     t0 = time.monotonic()
     last_activity_at = t0
@@ -506,6 +728,8 @@ def invoke_cli_agent_stream(
     raw_logs: list[str] = []
     tokens_in = max(1, len(full_prompt) // 4)
     tokens_out = 0
+    cache_read_tokens = 0
+    cache_creation_tokens = 0
     conv_id = conversation_id or ""
     trace_events: list[dict[str, Any]] = []
 
@@ -597,6 +821,10 @@ def invoke_cli_agent_stream(
                         tokens_in = int(evt["tokens_in"])
                     if evt.get("tokens_out"):
                         tokens_out = int(evt["tokens_out"])
+                    if evt.get("cache_read_tokens"):
+                        cache_read_tokens = int(evt["cache_read_tokens"])
+                    if evt.get("cache_creation_tokens"):
+                        cache_creation_tokens = int(evt["cache_creation_tokens"])
                     if evt.get("conversation_id"):
                         conv_id = str(evt["conversation_id"])
                 elif etype == "log":
@@ -626,7 +854,20 @@ def invoke_cli_agent_stream(
         tokens_out = max(1, len(output_text) // 4)
 
     duration_ms = int((time.monotonic() - t0) * 1000)
-    run_id = _record_agent_run(agent, role, prompt, status, tokens_in, tokens_out, duration_ms, output_text, conv_id)
+    run_id = _record_agent_run(
+        agent,
+        role,
+        prompt,
+        status,
+        tokens_in,
+        tokens_out,
+        duration_ms,
+        output_text,
+        conv_id,
+        model=model or "default",
+        cache_read_tokens=cache_read_tokens,
+        cache_creation_tokens=cache_creation_tokens,
+    )
 
     return {
         "run_id": run_id,
@@ -637,6 +878,8 @@ def invoke_cli_agent_stream(
         "output": output_text,
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
+        "cache_read_tokens": cache_read_tokens,
+        "cache_creation_tokens": cache_creation_tokens,
         "duration_ms": duration_ms,
         "conversation_id": conv_id,
         "trace": trace_events[:60],

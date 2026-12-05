@@ -90,11 +90,11 @@ export const WORKFLOW_PRESETS: WorkflowPresetConfig[] = [
   {
     id: 'chat',
     label: 'Chat',
-    shortDesc: 'Direct Q&A with a single agent',
+    shortDesc: 'Direct conversation with tools enabled',
     requestPlan: false,
     defaultAgent: 'agy',
     defaultBuilder: 'claude',
-    defaultPerm: 'plan',
+    defaultPerm: 'auto',
   },
   {
     id: 'research',

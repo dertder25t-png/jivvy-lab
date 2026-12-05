@@ -21,6 +21,11 @@ interface AgentWatcher {
 
 export function AgentsView() {
   const [configs, setConfigs] = useState<AgentConfig[]>([]);
+  const [modelOptions, setModelOptions] = useState<Record<string, Array<{ id: string; label: string }>>>({});
+  const [tokenStats, setTokenStats] = useState<{
+    by_agent: Array<{ agent: string; runs: number; tokens_in: number; tokens_out: number; cache_read_tokens: number; avg_tokens: number }>;
+    by_role: Array<{ role: string; runs: number; tokens_in: number; tokens_out: number; cache_read_tokens: number; avg_tokens: number }>;
+  } | null>(null);
   const [runs, setRuns] = useState<AgentRun[]>([]);
   const [tools, setTools] = useState<Record<string, CliToolStatus>>({});
   const [testAgent, setTestAgent] = useState('gemini');
@@ -39,19 +44,28 @@ export function AgentsView() {
   const [wOneshot, setWOneshot] = useState(false);
   const [wPrompt, setWPrompt] = useState('Check the status/log and continue the next step if ready.');
 
-  async function load() {
-    const [data, watcherRows] = await Promise.all([
+  async function load(refreshModels = false) {
+    const [data, watcherRows, models, stats] = await Promise.all([
       api<{
         configs: AgentConfig[];
         runs: AgentRun[];
         cli_tools: Record<string, CliToolStatus>;
       }>('/api/agents'),
       api<AgentWatcher[]>('/api/watchers').catch(() => []),
+      api<Record<string, Array<{ id: string; label: string }>>>(
+        refreshModels ? '/api/agents/models?refresh=true' : '/api/agents/models'
+      ).catch(() => ({})),
+      api<{
+        by_agent: Array<{ agent: string; runs: number; tokens_in: number; tokens_out: number; cache_read_tokens: number; avg_tokens: number }>;
+        by_role: Array<{ role: string; runs: number; tokens_in: number; tokens_out: number; cache_read_tokens: number; avg_tokens: number }>;
+      }>('/api/agents/token-stats').catch(() => null),
     ]);
     setConfigs(data.configs);
     setRuns(data.runs);
     setTools(data.cli_tools);
     setWatchers(watcherRows);
+    setModelOptions(models);
+    setTokenStats(stats);
   }
 
   useEffect(() => {
@@ -72,6 +86,33 @@ export function AgentsView() {
     await api(`/api/agents/${cfg.agent}`, {
       method: 'PATCH',
       body: JSON.stringify({ token_budget_daily: Number(val) }),
+    });
+    await load();
+  }
+
+  async function updateAgentModel(cfg: AgentConfig, modelName: string) {
+    await api(`/api/agents/${cfg.agent}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ model_name: modelName }),
+    });
+    await load();
+  }
+
+  async function createOvernightClaudeWatcher() {
+    await api('/api/watchers', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: 'Overnight Claude Watchdog',
+        watch_type: 'periodic',
+        target: '',
+        trigger_pattern: '',
+        agent: 'claude',
+        session_id: 'default',
+        prompt:
+          'Overnight check-in: inspect /api/telemetry, /api/watchdog, and /api/experiments. Resolve safe alerts, recover eGPU if needed, queue/start next experiment if ready, and log any findings to /api/memory.',
+        interval_s: 180,
+        oneshot: false,
+      }),
     });
     await load();
   }
@@ -145,13 +186,22 @@ export function AgentsView() {
   return (
     <div className="space-y-4">
       <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
-        <div>
-          <h3 className="flex items-center gap-2 text-sm font-medium text-zinc-200">
-            <Eye className="h-4 w-4 text-emerald-400" /> Watchers (Low-Token Watchdog)
-          </h3>
-          <p className="text-[11px] text-zinc-400 mt-0.5">
-            Checks logs, experiments, or timers in Python with zero tokens—only wakes the AI agent when triggered.
-          </p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-medium text-zinc-200">
+              <Eye className="h-4 w-4 text-emerald-400" /> Watchers (Low-Token Watchdog)
+            </h3>
+            <p className="text-[11px] text-zinc-400 mt-0.5">
+              Checks logs, experiments, or timers in Python with zero tokens—only wakes the AI agent when triggered.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={createOvernightClaudeWatcher}
+            className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20"
+          >
+            + Overnight Claude Watchdog (3m)
+          </button>
         </div>
 
         <form onSubmit={createWatcher} className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4 text-xs">
@@ -324,7 +374,21 @@ export function AgentsView() {
                   {c.enabled ? 'Enabled' : 'Paused'}
                 </button>
               </div>
-              <div className="text-xs text-zinc-400 space-y-1">
+              <div className="text-xs text-zinc-400 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span>Model</span>
+                  <select
+                    value={c.model_name || ''}
+                    onChange={(e) => updateAgentModel(c, e.target.value)}
+                    className="max-w-[175px] rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[11px] text-zinc-200"
+                  >
+                    {(modelOptions[c.agent] || [{ id: '', label: 'Default (CLI config)' }]).map((m) => (
+                      <option key={m.id || 'default'} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
                 <div className="flex justify-between">
                   <span>Permission</span>
                   <span className="font-mono text-zinc-200">{c.permission_mode}</span>
@@ -343,6 +407,40 @@ export function AgentsView() {
           );
         })}
       </div>
+
+      {tokenStats && (tokenStats.by_role.length > 0 || tokenStats.by_agent.length > 0) && (
+        <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-medium text-zinc-200">Token Efficiency by Role & Agent</h3>
+            <span className="text-[11px] text-zinc-500">All recorded runs (includes cache hits)</span>
+          </div>
+          <div className="grid gap-3 md:grid-cols-2 text-xs">
+            <div className="space-y-1.5">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">By Role</div>
+              {tokenStats.by_role.slice(0, 6).map((r) => (
+                <div key={r.role} className="flex items-center justify-between rounded border border-zinc-800/80 bg-zinc-950/60 px-2.5 py-1.5">
+                  <span className="text-zinc-200 truncate">{r.role} ({r.runs})</span>
+                  <span className="font-mono text-[11px] text-zinc-400">
+                    avg {Number(r.avg_tokens || 0).toLocaleString()} tok
+                    {r.cache_read_tokens > 0 ? ` · ${r.cache_read_tokens.toLocaleString()} cached` : ''}
+                  </span>
+                </div>
+              ))}
+            </div>
+            <div className="space-y-1.5">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">By Agent</div>
+              {tokenStats.by_agent.map((a) => (
+                <div key={a.agent} className="flex items-center justify-between rounded border border-zinc-800/80 bg-zinc-950/60 px-2.5 py-1.5">
+                  <span className="font-mono uppercase text-zinc-200">{a.agent} ({a.runs})</span>
+                  <span className="font-mono text-[11px] text-zinc-400">
+                    {(a.tokens_in + a.tokens_out).toLocaleString()} tok · avg {Number(a.avg_tokens || 0).toLocaleString()}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       <form onSubmit={runTest} className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4 space-y-2.5">
         <div className="flex items-center justify-between">
@@ -394,13 +492,22 @@ export function AgentsView() {
       </form>
 
       <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
-        <div>
-          <h3 className="flex items-center gap-2 text-sm font-medium text-zinc-200">
-            <Eye className="h-4 w-4 text-emerald-400" /> Watchers (Low-Token Watchdog)
-          </h3>
-          <p className="text-[11px] text-zinc-400 mt-0.5">
-            Checks logs, experiments, or timers in Python with zero tokens—only wakes the AI agent when triggered.
-          </p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-medium text-zinc-200">
+              <Eye className="h-4 w-4 text-emerald-400" /> Watchers (Low-Token Watchdog)
+            </h3>
+            <p className="text-[11px] text-zinc-400 mt-0.5">
+              Checks logs, experiments, or timers in Python with zero tokens—only wakes the AI agent when triggered.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={createOvernightClaudeWatcher}
+            className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20"
+          >
+            + Overnight Claude Watchdog (3m)
+          </button>
         </div>
 
         <form onSubmit={createWatcher} className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4 text-xs">

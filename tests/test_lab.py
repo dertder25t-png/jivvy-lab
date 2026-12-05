@@ -790,5 +790,145 @@ def test_restart_safety_endpoint():
                 main_mod.CHAT_JOBS.pop("job-rs-1", None)
 
 
+def test_overnight_mode_allows_agents_and_watchdog_dedupes() -> None:
+    from backend.app.config import RESOURCE_MODES
+    from backend.app.services.watchdog import record_watchdog_event
+
+    assert RESOURCE_MODES["overnight"]["allow_cloud_agents"] is True
+    with TestClient(app):
+        assert record_watchdog_event("warn", "thermal_warn", "Hot CPU", "monitoring", dedupe_window_s=120) is True
+        assert record_watchdog_event("warn", "thermal_warn", "Hot CPU again", "monitoring", dedupe_window_s=120) is False
+
+
+def test_claude_awareness_permissions_and_agy_models() -> None:
+    with TestClient(app) as client:
+        ctx = cli_bridge.build_compact_context()
+        assert "LAB_ENVIRONMENT:" in ctx
+        assert "/api/watchers" in ctx
+        assert "LIVE_LAB_STATE:" in ctx
+
+        cmd_claude, _ = cli_bridge._build_cli_command("claude", "/usr/bin/claude", "hi", "auto", "")
+        assert "--permission-mode" in cmd_claude
+        assert cmd_claude[cmd_claude.index("--permission-mode") + 1] == "bypassPermissions"
+
+        models = client.get("/api/agents/models").json()
+        agy_ids = {m["id"] for m in models["agy"]}
+        assert "gemini-4-neon-high" in agy_ids
+        assert "claude-sonnet-5-5-high" in agy_ids
+
+
+def test_chat_session_resumes_conversation_id(monkeypatch) -> None:
+    seen_conv_ids: list[str | None] = []
+
+    def fake_stream(agent, role, prompt, **kwargs):
+        seen_conv_ids.append(kwargs.get("conversation_id"))
+        return {
+            "run_id": 1,
+            "agent": agent,
+            "role": role,
+            "model": "gemini-4-neon-high",
+            "status": "success",
+            "output": "Reply",
+            "tokens_in": 10,
+            "tokens_out": 5,
+            "duration_ms": 50,
+            "conversation_id": "agy-conv-999",
+            "trace": [],
+        }
+
+    with TestClient(app) as client:
+        with monkeypatch.context() as m:
+            from backend.app import main as main_mod
+
+            m.setattr(main_mod, "invoke_cli_agent_stream", fake_stream)
+            r1 = client.post(
+                "/api/chat/send-async",
+                json={"content": "hello", "session_id": "resume-sess", "agent": "agy"},
+            )
+            assert r1.status_code == 200
+            client.get(f"/api/chat/stream/{r1.json()['job_id']}")
+
+            r2 = client.post(
+                "/api/chat/send-async",
+                json={"content": "follow up", "session_id": "resume-sess", "agent": "agy"},
+            )
+            assert r2.status_code == 200
+            client.get(f"/api/chat/stream/{r2.json()['job_id']}")
+
+    assert seen_conv_ids == [None, "agy-conv-999"]
+
+
+def test_builder_context_smart_audit_and_token_stats(monkeypatch) -> None:
+    from backend.app import main as main_mod
+    from backend.app.db import db_session, utc_now
+
+    plan_txt = "Update backend/app/main.py and backend/app/services/cli_bridge.py to reduce prompt size."
+    targets = cli_bridge.extract_target_paths(plan_txt)
+    assert "backend/app/main.py" in targets
+    assert "backend/app/services/cli_bridge.py" in targets
+
+    bctx = cli_bridge.build_builder_context(plan_txt)
+    assert "TARGET_FILES:" in bctx
+    assert "TOKEN_EFFICIENCY_RULES:" in bctx
+    assert "LAB_ENVIRONMENT:" not in bctx
+
+    cmd_agy, _ = cli_bridge._build_cli_command("agy", "/usr/bin/agy", "build", "accept-edits", "", effort="low")
+    assert "--effort" in cmd_agy
+    assert cmd_agy[cmd_agy.index("--effort") + 1] == "low"
+
+    ev = cli_bridge.parse_stream_event(
+        json.dumps({
+            "type": "result",
+            "result": "ok",
+            "usage": {"input_tokens": 50, "output_tokens": 10, "cache_read_input_tokens": 1200},
+        })
+    )
+    assert ev[0]["cache_read_tokens"] == 1200
+
+    calls: list[str] = []
+
+    def fake_stream(agent, role, prompt, **kwargs):
+        calls.append(role)
+        return {
+            "run_id": 1,
+            "agent": agent,
+            "role": role,
+            "model": "sonnet",
+            "status": "success",
+            "output": "Implemented",
+            "tokens_in": 100,
+            "tokens_out": 20,
+            "cache_read_tokens": 400,
+            "cache_creation_tokens": 0,
+            "duration_ms": 30,
+            "conversation_id": "",
+            "trace": [],
+        }
+
+    with TestClient(app) as client:
+        with db_session() as conn:
+            cur = conn.execute(
+                "INSERT INTO chat_messages (session_id, sender, content, plan_json, plan_status, created_at) VALUES (?, 'agy', ?, ?, 'proposed', ?)",
+                ("opt-sess", plan_txt, json.dumps({"builder_agent": "claude", "planner_agent": "agy"}), utc_now()),
+            )
+            msg_id = int(cur.lastrowid or 0)
+
+        with monkeypatch.context() as m:
+            m.setattr(main_mod, "invoke_cli_agent_stream", fake_stream)
+            m.setattr(main_mod, "get_working_diff", lambda max_chars=3500: {"status": "", "stat": "", "patch": ""})
+            res = client.post(f"/api/chat/delegate-async/{msg_id}", json={"audit_mode": "smart", "effort": "low"})
+            assert res.status_code == 200
+            client.get(f"/api/chat/stream/{res.json()['job_id']}")
+
+        # Smart audit skipped Phase 2 LLM call when working diff was empty
+        assert calls == ["Implementation Engineer"]
+
+        stats = client.get("/api/agents/token-stats")
+        assert stats.status_code == 200
+        assert "by_agent" in stats.json() and "by_role" in stats.json()
+
+
+
+
 
 

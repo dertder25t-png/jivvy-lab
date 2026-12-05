@@ -81,8 +81,20 @@ export default function App() {
             <div className="h-2.5 w-2.5 rounded-full bg-emerald-400" />
             <h1 className="text-sm font-semibold tracking-tight">Jivvy AI Research Lab</h1>
           </div>
-          <div className="text-[11px] font-mono text-zinc-400">
-            {telemetry ? `RAM ${telemetry.ram.percent}% • Mode: ${telemetry.resource_mode}` : 'Initializing'}
+          <div className="flex items-center gap-2.5 text-[11px] font-mono text-zinc-400">
+            {telemetry?.unresolved_alerts && telemetry.unresolved_alerts.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setTab('chat')}
+                className="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-300 hover:bg-amber-500/25"
+                title={telemetry.unresolved_alerts[0].message}
+              >
+                {telemetry.unresolved_alerts.length} alert{telemetry.unresolved_alerts.length > 1 ? 's' : ''}
+              </button>
+            )}
+            <span>
+              {telemetry ? `RAM ${telemetry.ram.percent}% • Mode: ${telemetry.resource_mode}` : 'Initializing'}
+            </span>
           </div>
         </div>
         <nav className="mx-auto flex max-w-6xl gap-1 overflow-x-auto px-4 pb-2">

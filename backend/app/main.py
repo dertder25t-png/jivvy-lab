@@ -22,6 +22,8 @@ from .db import db_session, init_db, sync_shared_state, utc_now
 from .services.brain_live import get_live_brain_runs
 from .services.brain_smoke import probe_saved_brain, run_brain_smoke_test
 from .services.cli_bridge import (
+    build_builder_context,
+    compact_plan_for_builder,
     discover_cli_tools,
     get_agent_model_options,
     invoke_cli_agent,
@@ -44,7 +46,7 @@ from .services.exporter import (
     render_markdown_report,
     render_zip_bundle,
 )
-from .services.git_history import annotate_commit, get_commit_diff, get_git_history, rollback_commit
+from .services.git_history import annotate_commit, get_commit_diff, get_git_history, get_working_diff, rollback_commit
 from .services.hardware import get_telemetry_snapshot, run_egpu_recover, run_egpu_unplug
 from .services.watchdog import evaluate_watchers, run_watchdog_check, set_watcher_callback, watchdog_loop
 
@@ -55,6 +57,11 @@ def _on_watcher_triggered(watcher: dict[str, Any], reason: str) -> bool:
     with CHAT_JOBS_LOCK:
         already_running = any(j["status"] == "running" and j["session_id"] == session_id for j in CHAT_JOBS.values())
     if already_running:
+        wid = watcher.get("id")
+        with PENDING_WATCHERS_LOCK:
+            already_queued = any(w.get("id") == wid for w, _ in PENDING_MANUAL_WATCHERS)
+            if not already_queued:
+                PENDING_MANUAL_WATCHERS.append((watcher, reason))
         return False
     trigger_prompt = f"[WATCHER: {watcher.get('name')}]\n{reason}\n\nINSTRUCTION:\n{watcher.get('prompt')}"
     with db_session() as conn:
@@ -70,6 +77,7 @@ def _on_watcher_triggered(watcher: dict[str, Any], reason: str) -> bool:
                 utc_now(),
             ),
         )
+    conv_id = _get_session_conversation_id(session_id, agent)
     _launch_chat_stream_job(
         session_id=session_id,
         target_agent=agent,
@@ -82,6 +90,7 @@ def _on_watcher_triggered(watcher: dict[str, Any], reason: str) -> bool:
         include_context=True,
         request_plan=False,
         workflow_preset="chat",
+        conversation_id=conv_id,
     )
     return True
 
@@ -191,11 +200,15 @@ class ChatSendReq(BaseModel):
     builder_model: str | None = None
     workflow_preset: str | None = None
     attachments: list[dict[str, str]] | None = None
+    conversation_id: str | None = None
+    reset_conversation: bool = False
 
 
 class ChatDelegateReq(BaseModel):
     builder_model: str | None = None
     planner_model: str | None = None
+    audit_mode: str = "smart"  # smart | always | skip
+    effort: str | None = None  # low | medium | high
 
 
 class AgentConfigUpdateReq(BaseModel):
@@ -294,9 +307,16 @@ def telemetry() -> dict[str, Any]:
                 "SELECT id, title, status, metrics_json, finished_at FROM experiments WHERE status='completed' ORDER BY id DESC LIMIT 10"
             ).fetchall()
         ]
+        unresolved_alerts = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, severity, event_type, message, action_taken, created_at FROM watchdog_events WHERE resolved = 0 ORDER BY id DESC LIMIT 8"
+            ).fetchall()
+        ]
     snap["resource_mode"] = mode
     snap["active_experiments"] = running
     snap["recent_completed"] = recent_completed
+    snap["unresolved_alerts"] = unresolved_alerts
     return snap
 
 
@@ -553,10 +573,32 @@ def list_chat_sessions() -> list[dict[str, Any]]:
 def list_chat(session_id: str = "default") -> list[dict[str, Any]]:
     with db_session() as conn:
         rows = conn.execute(
-            "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY id ASC LIMIT 100",
+            """
+            SELECT * FROM (
+                SELECT * FROM chat_messages WHERE session_id = ? ORDER BY id DESC LIMIT 200
+            ) ORDER BY id ASC
+            """,
             (session_id,),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def _get_session_conversation_id(session_id: str, agent: str) -> str | None:
+    """Return the latest CLI conversation_id for (session_id, agent) so follow-ups resume seamlessly."""
+    with db_session() as conn:
+        rows = conn.execute(
+            "SELECT plan_json FROM chat_messages WHERE session_id = ? AND sender = ? ORDER BY id DESC LIMIT 10",
+            (session_id, agent),
+        ).fetchall()
+    for r in rows:
+        try:
+            meta = json.loads(r["plan_json"] or "{}")
+            cid = str(meta.get("conversation_id") or "").strip()
+            if cid:
+                return cid
+        except Exception:
+            continue
+    return None
 
 
 @app.delete("/api/chat")
@@ -705,6 +747,9 @@ def send_chat(req: ChatSendReq) -> dict[str, Any]:
         )
 
     role, prompt, target_agent, builder_agent = _prepare_chat_prompt(req, history_block)
+    conv_id = None if req.reset_conversation else (
+        req.conversation_id or (_get_session_conversation_id(req.session_id, target_agent) if req.include_history else None)
+    )
     meta: dict[str, Any] = {
         "builder_agent": builder_agent,
         "planner_agent": target_agent,
@@ -719,6 +764,7 @@ def send_chat(req: ChatSendReq) -> dict[str, Any]:
             include_context=req.include_context,
             permission_mode=req.permission_mode,
             model_override=req.model,
+            conversation_id=conv_id,
         )
         reply_text = res["output"]
         plan_status = "proposed" if req.request_plan and res["status"] == "success" else "none"
@@ -728,6 +774,7 @@ def send_chat(req: ChatSendReq) -> dict[str, Any]:
             "duration_ms": res.get("duration_ms", 0),
             "tokens_in": res.get("tokens_in", 0),
             "tokens_out": res.get("tokens_out", 0),
+            "conversation_id": res.get("conversation_id") or conv_id or "",
         })
         if plan_status == "proposed":
             meta["plan_text"] = reply_text
@@ -774,6 +821,8 @@ def _launch_chat_stream_job(
             "model": model or "",
             "builder_model": builder_model or "",
             "permission_mode": permission_mode or "",
+            "workflow_preset": workflow_preset or "chat",
+            "request_plan": bool(request_plan),
             "role": role,
             "status": "running",
             "started_at": now,
@@ -825,6 +874,25 @@ def _launch_chat_stream_job(
                     cancel_event=cancel_evt,
                     conversation_id=current_conv or None,
                 )
+                if (
+                    current_conv
+                    and res["status"] == "error"
+                    and not cancel_evt.is_set()
+                    and any(k in (res.get("output") or "").lower() for k in ("conversation", "session", "not found", "invalid"))
+                ):
+                    _push_job_event(job_id, {"type": "log", "text": "Previous CLI session expired; starting fresh context..."})
+                    current_conv = ""
+                    res = invoke_cli_agent_stream(
+                        target_agent,
+                        current_role,
+                        current_prompt,
+                        include_context=True,
+                        permission_mode=permission_mode,
+                        model_override=model,
+                        on_event=lambda e: _push_job_event(job_id, e),
+                        cancel_event=cancel_evt,
+                        conversation_id=None,
+                    )
                 res_status = res["status"]
                 if res.get("conversation_id"):
                     current_conv = str(res["conversation_id"])
@@ -917,6 +985,9 @@ def send_chat_async(req: ChatSendReq) -> dict[str, Any]:
         user_msg = dict(conn.execute("SELECT * FROM chat_messages WHERE id = ?", (cur.lastrowid,)).fetchone())
 
     role, prompt, target_agent, builder_agent = _prepare_chat_prompt(req, history_block)
+    conv_id = None if req.reset_conversation else (
+        req.conversation_id or (_get_session_conversation_id(req.session_id, target_agent) if req.include_history else None)
+    )
     job_id = _launch_chat_stream_job(
         session_id=req.session_id,
         target_agent=target_agent,
@@ -929,6 +1000,7 @@ def send_chat_async(req: ChatSendReq) -> dict[str, Any]:
         include_context=req.include_context,
         request_plan=req.request_plan,
         workflow_preset=req.workflow_preset or "",
+        conversation_id=conv_id,
     )
     return {"job_id": job_id, "user_message": user_msg}
 
@@ -951,6 +1023,14 @@ def delegate_plan_async(msg_id: int, req: ChatDelegateReq | None = None) -> dict
     builder_agent = pmeta.get("builder_agent") or ("agy" if planner_agent == "claude" else "claude")
     builder_model = (req.builder_model if req and req.builder_model is not None else pmeta.get("builder_model")) or None
     planner_model = (req.planner_model if req and req.planner_model is not None else pmeta.get("model")) or None
+    audit_mode = (req.audit_mode if req else "smart") or "smart"
+    effort = req.effort if req else None
+
+    FAST_AUDITOR_MODELS: dict[str, str] = {
+        "claude": "haiku",
+        "agy": "gemini-4-hydrogen-low",
+        "gemini": "gemini-2.5-flash",
+    }
 
     job_id = uuid.uuid4().hex[:12]
     cancel_evt = threading.Event()
@@ -978,7 +1058,9 @@ def delegate_plan_async(msg_id: int, req: ChatDelegateReq | None = None) -> dict
         }
 
     def worker() -> None:
-        plan_prompt = f"Implement the following approved research plan faithfully and minimally:\n\n{msg['content']}"
+        compact_plan = compact_plan_for_builder(msg["content"])
+        builder_ctx = build_builder_context(msg["content"])
+        plan_prompt = f"{builder_ctx}\n\nAPPROVED_PLAN:\n{compact_plan}\n\nImplement the approved plan faithfully and minimally."
         _push_job_event(job_id, {
             "type": "phase",
             "agent": builder_agent,
@@ -991,11 +1073,12 @@ def delegate_plan_async(msg_id: int, req: ChatDelegateReq | None = None) -> dict
                 builder_agent,
                 "Implementation Engineer",
                 plan_prompt,
-                include_context=True,
+                include_context=False,
                 permission_mode="acceptEdits",
                 model_override=builder_model,
                 on_event=lambda e: _push_job_event(job_id, e),
                 cancel_event=cancel_evt,
+                effort=effort,
             )
             build_out = build_res["output"]
             final_status = "implemented" if build_res["status"] == "success" else "proposed"
@@ -1004,6 +1087,8 @@ def delegate_plan_async(msg_id: int, req: ChatDelegateReq | None = None) -> dict
                 "duration_ms": build_res.get("duration_ms", 0),
                 "tokens_in": build_res.get("tokens_in", 0),
                 "tokens_out": build_res.get("tokens_out", 0),
+                "cache_read_tokens": build_res.get("cache_read_tokens", 0),
+                "cache_creation_tokens": build_res.get("cache_creation_tokens", 0),
                 "trace": build_res.get("trace", []),
             })
         except Exception as exc:
@@ -1022,49 +1107,70 @@ def delegate_plan_async(msg_id: int, req: ChatDelegateReq | None = None) -> dict
             )
 
         if final_status == "implemented" and not cancel_evt.is_set():
-            _push_job_event(job_id, {
-                "type": "phase",
-                "agent": planner_agent,
-                "model": planner_model or "default",
-                "text": f"Phase 2/2: {planner_agent.upper()} auditing diff...",
-            })
-            diff = get_commit_diff("HEAD")[:3500]
-            try:
-                audit_res = invoke_cli_agent_stream(
-                    planner_agent,
-                    "Implementation Auditor",
-                    f"Audit this implementation summary and recent diff for research integrity and bugs:\n\nBuilder ({builder_agent}) output:\n{build_out[:1200]}\n\nDiff:\n{diff}",
-                    include_context=False,
-                    model_override=planner_model,
-                    on_event=lambda e: _push_job_event(job_id, e),
-                    cancel_event=cancel_evt,
-                )
-                audit_out = audit_res["output"]
-                audit_meta = {
-                    "role": "Implementation Auditor",
-                    "model": audit_res.get("model", ""),
-                    "duration_ms": audit_res.get("duration_ms", 0),
-                    "tokens_in": audit_res.get("tokens_in", 0),
-                    "tokens_out": audit_res.get("tokens_out", 0),
-                    "trace": audit_res.get("trace", []),
-                }
+            work_diff = get_working_diff(max_chars=3500)
+            has_changes = bool(work_diff["patch"] or work_diff["status"])
+            if audit_mode == "skip" or (audit_mode == "smart" and not has_changes):
+                reason = "skipped by policy" if audit_mode == "skip" else "no uncommitted working-tree diff"
+                _push_job_event(job_id, {
+                    "type": "phase",
+                    "agent": planner_agent,
+                    "text": f"Phase 2/2: Deterministic check ({reason}) — 0 audit tokens.",
+                })
                 with db_session() as conn:
                     conn.execute("UPDATE chat_messages SET plan_status = 'audited' WHERE id = ?", (msg_id,))
-                    conn.execute(
-                        """
-                        INSERT INTO chat_messages (session_id, sender, content, plan_json, plan_status, created_at)
-                        VALUES (?, ?, ?, ?, 'none', ?)
-                        """,
-                        (msg["session_id"], planner_agent, f"[AUDIT]\n{audit_out}", json.dumps(audit_meta), utc_now()),
+            else:
+                eff_audit_model = (
+                    FAST_AUDITOR_MODELS.get(planner_agent, planner_model)
+                    if audit_mode == "smart"
+                    else planner_model
+                )
+                _push_job_event(job_id, {
+                    "type": "phase",
+                    "agent": planner_agent,
+                    "model": eff_audit_model or "default",
+                    "text": f"Phase 2/2: {planner_agent.upper()} auditing working diff...",
+                })
+                diff_text = work_diff["patch"] or work_diff["stat"] or get_commit_diff("HEAD")[:3500]
+                try:
+                    audit_res = invoke_cli_agent_stream(
+                        planner_agent,
+                        "Implementation Auditor",
+                        f"Audit this implementation summary and working diff for bugs or regressions (be concise):\n\nBuilder ({builder_agent}) summary:\n{build_out[:900]}\n\nStatus:\n{work_diff['status']}\n\nDiff:\n{diff_text}",
+                        include_context=False,
+                        model_override=eff_audit_model,
+                        on_event=lambda e: _push_job_event(job_id, e),
+                        cancel_event=cancel_evt,
+                        effort="low",
                     )
-            except Exception as exc:
-                _push_job_event(job_id, {"type": "error", "text": f"Audit error: {exc}"})
+                    audit_out = audit_res["output"]
+                    audit_meta = {
+                        "role": "Implementation Auditor",
+                        "model": audit_res.get("model", ""),
+                        "duration_ms": audit_res.get("duration_ms", 0),
+                        "tokens_in": audit_res.get("tokens_in", 0),
+                        "tokens_out": audit_res.get("tokens_out", 0),
+                        "cache_read_tokens": audit_res.get("cache_read_tokens", 0),
+                        "trace": audit_res.get("trace", []),
+                    }
+                    with db_session() as conn:
+                        conn.execute("UPDATE chat_messages SET plan_status = 'audited' WHERE id = ?", (msg_id,))
+                        conn.execute(
+                            """
+                            INSERT INTO chat_messages (session_id, sender, content, plan_json, plan_status, created_at)
+                            VALUES (?, ?, ?, ?, 'none', ?)
+                            """,
+                            (msg["session_id"], planner_agent, f"[AUDIT]\n{audit_out}", json.dumps(audit_meta), utc_now()),
+                        )
+                except Exception as exc:
+                    _push_job_event(job_id, {"type": "error", "text": f"Audit error: {exc}"})
 
         final_job_status = "cancelled" if cancel_evt.is_set() else "done"
         with CHAT_JOBS_LOCK:
             if job_id in CHAT_JOBS:
                 CHAT_JOBS[job_id]["status"] = final_job_status
         _push_job_event(job_id, {"type": "done", "status": final_job_status})
+        if final_job_status != "cancelled":
+            _drain_pending_watchers_for_session(msg["session_id"])
 
     threading.Thread(target=worker, daemon=True).start()
     return {"job_id": job_id, "msg_id": msg_id}
@@ -1153,6 +1259,8 @@ def steer_chat_job(job_id: str, req: ChatSteerReq) -> dict[str, Any]:
             model = str(job.get("model") or "") or None
             builder_model = str(job.get("builder_model") or "") or None
             perm = str(job.get("permission_mode") or "") or None
+            wf_preset = str(job.get("workflow_preset") or "chat")
+            req_plan = bool(job.get("request_plan", False))
             role = str(job.get("role") or "Direct Chat")
             conv_id = str(job.get("conversation_id") or "") or None
             recent_txt = "".join(
@@ -1160,6 +1268,15 @@ def steer_chat_job(job_id: str, req: ChatSteerReq) -> dict[str, Any]:
                 for e in job.get("events", [])
                 if e.get("type") == "text_delta"
             )[-1000:]
+
+    if is_running and req.mode != "followup":
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            with CHAT_JOBS_LOCK:
+                j = CHAT_JOBS.get(job_id)
+                if not j or j.get("status") != "running":
+                    break
+            time.sleep(0.05)
 
     if is_running and req.mode == "followup":
         _push_job_event(job_id, {
@@ -1198,8 +1315,8 @@ def steer_chat_job(job_id: str, req: ChatSteerReq) -> dict[str, Any]:
         builder_model=builder_model,
         permission_mode=perm,
         include_context=True,
-        request_plan=False,
-        workflow_preset="chat",
+        request_plan=req_plan,
+        workflow_preset=wf_preset,
         conversation_id=conv_id,
     )
     return {"job_id": job_id, "queued": False, "new_job_id": new_job_id, "user_message": user_msg}
@@ -1301,8 +1418,48 @@ def get_agents() -> dict[str, Any]:
 
 
 @app.get("/api/agents/models")
-def get_agent_models() -> dict[str, list[dict[str, str]]]:
-    return get_agent_model_options()
+def get_agent_models(refresh: bool = False) -> dict[str, list[dict[str, str]]]:
+    return get_agent_model_options(force_refresh=refresh)
+
+
+@app.get("/api/agents/token-stats")
+def get_agent_token_stats() -> dict[str, Any]:
+    """Aggregate token usage, cache hits, and average tokens per run by agent and role."""
+    with db_session() as conn:
+        by_agent = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT agent,
+                       COUNT(*) AS runs,
+                       SUM(tokens_in) AS tokens_in,
+                       SUM(tokens_out) AS tokens_out,
+                       SUM(cache_read_tokens) AS cache_read_tokens,
+                       SUM(cache_creation_tokens) AS cache_creation_tokens,
+                       ROUND(AVG(tokens_in + tokens_out), 0) AS avg_tokens
+                FROM agent_runs
+                GROUP BY agent
+                ORDER BY (SUM(tokens_in) + SUM(tokens_out)) DESC
+                """
+            ).fetchall()
+        ]
+        by_role = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT role,
+                       COUNT(*) AS runs,
+                       SUM(tokens_in) AS tokens_in,
+                       SUM(tokens_out) AS tokens_out,
+                       SUM(cache_read_tokens) AS cache_read_tokens,
+                       ROUND(AVG(tokens_in + tokens_out), 0) AS avg_tokens
+                FROM agent_runs
+                GROUP BY role
+                ORDER BY (SUM(tokens_in) + SUM(tokens_out)) DESC
+                """
+            ).fetchall()
+        ]
+    return {"by_agent": by_agent, "by_role": by_role}
 
 
 @app.patch("/api/agents/{agent}")

@@ -1,6 +1,8 @@
 import {
   Activity,
+  AlertTriangle,
   Bot,
+  Check,
   Eraser,
   Paperclip,
   PanelLeft,
@@ -94,23 +96,72 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
   const [workflow, setWorkflow] = useState<WorkflowPresetId>(() => {
     try {
       const saved = localStorage.getItem('jivvy.chat.workflow') as WorkflowPresetId | null;
-      return WORKFLOW_PRESETS.some((p) => p.id === saved) ? (saved as WorkflowPresetId) : 'build';
+      return WORKFLOW_PRESETS.some((p) => p.id === saved) ? (saved as WorkflowPresetId) : 'chat';
     } catch {
-      return 'build';
+      return 'chat';
     }
   });
-  const [agent, setAgent] = useState<AgentChoice>('agy');
-  const [builderAgent, setBuilderAgent] = useState<AgentChoice>('claude');
-  const [permissionMode, setPermissionMode] = useState<PermChoice>('auto');
+  const [agent, setAgent] = useState<AgentChoice>(() => {
+    try {
+      const saved = localStorage.getItem('jivvy.chat.agent');
+      return saved === 'agy' || saved === 'claude' || saved === 'gemini' ? saved : 'agy';
+    } catch {
+      return 'agy';
+    }
+  });
+  const [builderAgent, setBuilderAgent] = useState<AgentChoice>(() => {
+    try {
+      const saved = localStorage.getItem('jivvy.chat.builderAgent');
+      return saved === 'agy' || saved === 'claude' || saved === 'gemini' ? saved : 'claude';
+    } catch {
+      return 'claude';
+    }
+  });
+  const [permissionMode, setPermissionMode] = useState<PermChoice>(() => {
+    try {
+      const saved = localStorage.getItem('jivvy.chat.permissionMode');
+      return saved === 'auto' || saved === 'acceptEdits' || saved === 'plan' ? saved : 'auto';
+    } catch {
+      return 'auto';
+    }
+  });
   const [includeContext, setIncludeContext] = useState(true);
   const [includeHistory, setIncludeHistory] = useState(true);
+  const [auditMode, setAuditMode] = useState<'smart' | 'always' | 'skip'>(() => {
+    try {
+      const s = localStorage.getItem('jivvy.chat.auditMode');
+      return s === 'always' || s === 'skip' ? s : 'smart';
+    } catch {
+      return 'smart';
+    }
+  });
+  const [builderEffort, setBuilderEffort] = useState<'' | 'low' | 'medium' | 'high'>(() => {
+    try {
+      const s = localStorage.getItem('jivvy.chat.builderEffort');
+      return s === 'low' || s === 'medium' || s === 'high' ? s : '';
+    } catch {
+      return '';
+    }
+  });
 
   const [agentConfigs, setAgentConfigs] = useState<AgentConfig[]>([]);
   const [modelOptions, setModelOptions] = useState<Record<string, ModelOption[]>>({});
-  const [agentModels, setAgentModels] = useState<Record<AgentChoice, string>>({
-    agy: '',
-    claude: 'sonnet',
-    gemini: 'gemini-2.5-pro',
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const [agentModels, setAgentModels] = useState<Record<AgentChoice, string>>(() => {
+    const defaults: Record<AgentChoice, string> = {
+      agy: '',
+      claude: 'sonnet',
+      gemini: 'gemini-2.5-pro',
+    };
+    try {
+      const saved = localStorage.getItem('jivvy.chat.agentModels');
+      if (saved) {
+        return { ...defaults, ...JSON.parse(saved) };
+      }
+    } catch {
+      // ignore
+    }
+    return defaults;
   });
 
   // Live streaming & independent job state
@@ -122,7 +173,6 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
   const [elapsedS, setElapsedS] = useState(0);
   const [liveIdleS, setLiveIdleS] = useState(0);
   const [liveStalled, setLiveStalled] = useState(false);
-  const [steerInput, setSteerInput] = useState('');
   const [steerBusy, setSteerBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -145,10 +195,16 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
       localStorage.setItem('jivvy.chat.leftOpen', String(leftOpen));
       localStorage.setItem('jivvy.chat.rightOpen', String(rightOpen));
       localStorage.setItem('jivvy.chat.workflow', workflow);
+      localStorage.setItem('jivvy.chat.agent', agent);
+      localStorage.setItem('jivvy.chat.builderAgent', builderAgent);
+      localStorage.setItem('jivvy.chat.permissionMode', permissionMode);
+      localStorage.setItem('jivvy.chat.agentModels', JSON.stringify(agentModels));
+      localStorage.setItem('jivvy.chat.auditMode', auditMode);
+      localStorage.setItem('jivvy.chat.builderEffort', builderEffort);
     } catch {
       // ignore storage errors
     }
-  }, [sessionId, leftOpen, rightOpen, workflow]);
+  }, [sessionId, leftOpen, rightOpen, workflow, agent, builderAgent, permissionMode, agentModels, auditMode, builderEffort]);
 
   function applyWorkflowPreset(presetId: WorkflowPresetId) {
     const cfg = WORKFLOW_PRESETS.find((p) => p.id === presetId);
@@ -187,7 +243,9 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
           const next = { ...prev };
           for (const c of agentsData.configs) {
             if (c.agent === 'agy' || c.agent === 'claude' || c.agent === 'gemini') {
-              next[c.agent] = c.model_name || '';
+              if (!next[c.agent] && c.model_name) {
+                next[c.agent] = c.model_name;
+              }
             }
           }
           return next;
@@ -195,6 +253,18 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
       }
     });
   }, []);
+
+  async function refreshModels() {
+    setRefreshingModels(true);
+    try {
+      const models = await api<Record<string, ModelOption[]>>('/api/agents/models?refresh=true');
+      setModelOptions(models);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setRefreshingModels(false);
+    }
+  }
 
   const attachStream = useCallback(
     (jobId: string, targetSession: string) => {
@@ -229,12 +299,32 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
           } else if (parsed.type === 'done') {
             es.close();
             eventSourceRef.current = null;
-            setActiveJobId(null);
-            setLivePhase('');
-            setLiveIdleS(0);
-            setLiveStalled(false);
-            loadSession(targetSession).catch(() => {});
-            refreshActiveJobs().catch(() => {});
+            const finalMsg = (parsed as LiveEvent & { message?: ChatMessage }).message;
+            if (finalMsg && typeof finalMsg.id === 'number') {
+              setMessages((prev) =>
+                prev.some((m) => m.id === finalMsg.id) ? prev : [...prev, finalMsg]
+              );
+              setActiveJobId(null);
+              setLivePreview('');
+              setLivePhase('');
+              setLiveIdleS(0);
+              setLiveStalled(false);
+              api<ChatSessionInfo[]>('/api/chat/sessions')
+                .then(setSessions)
+                .catch(() => {});
+              refreshActiveJobs().catch(() => {});
+            } else {
+              loadSession(targetSession)
+                .catch(() => {})
+                .finally(() => {
+                  setActiveJobId(null);
+                  setLivePreview('');
+                  setLivePhase('');
+                  setLiveIdleS(0);
+                  setLiveStalled(false);
+                });
+              refreshActiveJobs().catch(() => {});
+            }
           } else {
             setLiveIdleS(0);
             setLiveStalled(false);
@@ -399,6 +489,8 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
         body: JSON.stringify({
           builder_model: agentModels[builderAgent] || undefined,
           planner_model: agentModels[agent] || undefined,
+          audit_mode: auditMode,
+          effort: builderEffort || undefined,
         }),
       });
       attachStream(res.job_id, sessionId);
@@ -442,7 +534,7 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
   }
 
   async function steerJob(mode: 'interrupt' | 'followup') {
-    const msg = steerInput.trim();
+    const msg = input.trim();
     if (!activeJobId || !msg || steerBusy) return;
     setSteerBusy(true);
     setError('');
@@ -454,7 +546,8 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
           body: JSON.stringify({ message: msg, mode }),
         }
       );
-      setSteerInput('');
+      setInput('');
+      setMentionQuery(null);
       if (res.new_job_id) {
         await loadSession(sessionId);
         attachStream(res.new_job_id, sessionId);
@@ -465,6 +558,20 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
     } finally {
       setSteerBusy(false);
     }
+  }
+
+  async function resolveAlert(alertId: number) {
+    await api(`/api/watchdog/resolve/${alertId}`, { method: 'POST' }).catch(() => {});
+  }
+
+  function askClaudeAboutAlert(alert: { id: number; severity: string; event_type: string; message: string }) {
+    setWorkflow('chat');
+    setAgent('claude');
+    setPermissionMode('auto');
+    setInput(
+      `@claude Investigate watchdog alert #${alert.id} ([${alert.severity}] ${alert.event_type}): ${alert.message}. Check telemetry/logs, fix or mitigate if needed, and resolve the alert via POST /api/watchdog/resolve/${alert.id}.`
+    );
+    textareaRef.current?.focus();
   }
 
   function startNewChat() {
@@ -569,10 +676,12 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
                 setAgentModels((prev) => ({ ...prev, [target]: model }))
               }
               modelOptions={modelOptions}
-              includeContext={includeContext}
-              onChangeIncludeContext={setIncludeContext}
-              includeHistory={includeHistory}
-              onChangeIncludeHistory={setIncludeHistory}
+              auditMode={auditMode}
+              onChangeAuditMode={setAuditMode}
+              builderEffort={builderEffort}
+              onChangeBuilderEffort={setBuilderEffort}
+              onRefreshModels={refreshModels}
+              refreshingModels={refreshingModels}
             />
           </div>
 
@@ -608,6 +717,39 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
             </button>
           </div>
         </div>
+
+        {telemetry?.unresolved_alerts && telemetry.unresolved_alerts.length > 0 && (
+          <div className="border-b border-amber-500/30 bg-amber-500/10 px-3 sm:px-6 py-2">
+            <div className="mx-auto max-w-3xl flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 min-w-0 text-amber-200">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <span className="font-semibold">
+                  {telemetry.unresolved_alerts.length} Watchdog Alert{telemetry.unresolved_alerts.length > 1 ? 's' : ''}:
+                </span>
+                <span className="truncate text-amber-100/90">
+                  [{telemetry.unresolved_alerts[0].severity}] {telemetry.unresolved_alerts[0].message}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => askClaudeAboutAlert(telemetry.unresolved_alerts![0])}
+                  className="rounded border border-amber-400/40 bg-amber-500/20 px-2 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/30"
+                >
+                  Ask Claude
+                </button>
+                <button
+                  type="button"
+                  onClick={() => resolveAlert(telemetry.unresolved_alerts![0].id)}
+                  className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-zinc-800"
+                  title="Mark alert resolved"
+                >
+                  <Check className="h-3 w-3" /> Resolve
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {error && (
           <div className="mx-auto mt-2 w-full max-w-3xl px-4">
@@ -807,39 +949,6 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
                   )}
 
                   {livePreview && <MarkdownRenderer content={livePreview} />}
-
-                  <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900/60 p-1.5">
-                    <input
-                      value={steerInput}
-                      onChange={(e) => setSteerInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          steerJob('interrupt');
-                        }
-                      }}
-                      placeholder="Message this running agent directly (steer or ask status)..."
-                      className="min-w-48 flex-1 bg-transparent px-2 py-1 text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      disabled={steerBusy || !steerInput.trim()}
-                      onClick={() => steerJob('followup')}
-                      className="rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
-                      title="Send as soon as the current turn finishes"
-                    >
-                      Queue
-                    </button>
-                    <button
-                      type="button"
-                      disabled={steerBusy || !steerInput.trim()}
-                      onClick={() => steerJob('interrupt')}
-                      className="rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
-                      title="Interrupt current run and send directly to this model"
-                    >
-                      Steer Now
-                    </button>
-                  </div>
                 </div>
               </div>
             )}
@@ -900,10 +1009,20 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
-                    send();
+                    if (busy) {
+                      steerJob('followup');
+                    } else {
+                      send();
+                    }
                   }
                 }}
-                placeholder={`Message ${agent.toUpperCase()} (${currentPreset.label}) · type @ to mention an agent...`}
+                placeholder={
+                  busy
+                    ? `Agent running — type a follow-up to queue or steer ${agent.toUpperCase()}...`
+                    : requestPlan
+                      ? `Describe what to plan with ${agent.toUpperCase()} (then approve ${builderAgent.toUpperCase()} to build)...`
+                      : `Message ${agent.toUpperCase()} · type @ to mention an agent...`
+                }
                 className="w-full resize-none bg-transparent px-1.5 py-1 text-[13px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
               />
 
@@ -979,14 +1098,37 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
                     <span>~{(contextEstimate.total / 1000).toFixed(1)}k tok</span>
                   </div>
 
-                  <button
-                    type="submit"
-                    disabled={busy || !input.trim()}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-40 transition"
-                  >
-                    <Send className="h-3.5 w-3.5" />
-                    <span>{busy ? 'Running' : 'Send'}</span>
-                  </button>
+                  {busy ? (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={steerBusy || !input.trim()}
+                        onClick={() => steerJob('followup')}
+                        className="rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-40 transition"
+                        title="Queue follow-up for when current turn finishes"
+                      >
+                        Queue
+                      </button>
+                      <button
+                        type="button"
+                        disabled={steerBusy || !input.trim()}
+                        onClick={() => steerJob('interrupt')}
+                        className="rounded-lg bg-amber-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-amber-500 disabled:opacity-40 transition"
+                        title="Interrupt current turn and redirect now"
+                      >
+                        Steer
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="submit"
+                      disabled={!input.trim()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-40 transition"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      <span>{requestPlan ? 'Create Plan' : 'Send'}</span>
+                    </button>
+                  )}
                 </div>
               </div>
             </div>

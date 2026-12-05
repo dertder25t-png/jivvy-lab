@@ -39,6 +39,14 @@ export interface TelemetrySnapshot {
     metrics_json: string;
     finished_at: string | null;
   }>;
+  unresolved_alerts?: Array<{
+    id: number;
+    severity: string;
+    event_type: string;
+    message: string;
+    action_taken: string;
+    created_at: string;
+  }>;
 }
 
 export interface Experiment {

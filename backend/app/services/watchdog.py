@@ -11,12 +11,31 @@ from typing import Any
 
 from ..config import RESOURCE_MODES
 from ..db import db_session, utc_now
-from .controller import cancel_experiment, pause_experiment
+from .controller import cancel_experiment, pause_experiment, start_experiment
 from .hardware import get_telemetry_snapshot, run_egpu_recover
 
 
-def record_watchdog_event(severity: str, event_type: str, message: str, action_taken: str = "") -> None:
+def record_watchdog_event(
+    severity: str,
+    event_type: str,
+    message: str,
+    action_taken: str = "",
+    dedupe_window_s: int = 0,
+) -> bool:
     with db_session() as conn:
+        if dedupe_window_s > 0:
+            recent = conn.execute(
+                """
+                SELECT created_at FROM watchdog_events
+                WHERE event_type = ? AND resolved = 0
+                ORDER BY id DESC LIMIT 1
+                """,
+                (event_type,),
+            ).fetchone()
+            if recent:
+                prev_dt = _parse_iso(recent["created_at"] or "")
+                if prev_dt and (datetime.now(timezone.utc) - prev_dt).total_seconds() < dedupe_window_s:
+                    return False
         conn.execute(
             """
             INSERT INTO watchdog_events (severity, event_type, message, action_taken, resolved, created_at)
@@ -24,6 +43,7 @@ def record_watchdog_event(severity: str, event_type: str, message: str, action_t
             """,
             (severity, event_type, message, action_taken, utc_now()),
         )
+    return True
 
 
 def run_watchdog_check() -> dict[str, Any]:
@@ -57,6 +77,7 @@ def run_watchdog_check() -> dict[str, Any]:
             "overheat",
             f"Critical temperature detected (CPU={cpu_temp}C, GPU={gpu_temp}C)",
             "; ".join(actions) or "alerted",
+            dedupe_window_s=120,
         )
     elif cpu_temp >= 92.0 or gpu_temp >= 90.0:
         record_watchdog_event(
@@ -64,6 +85,7 @@ def run_watchdog_check() -> dict[str, Any]:
             "thermal_warn",
             f"Elevated temperature (CPU={cpu_temp}C, GPU={gpu_temp}C)",
             "monitoring",
+            dedupe_window_s=120,
         )
 
     # 2. eGPU disconnect / unbound driver check
@@ -76,6 +98,7 @@ def run_watchdog_check() -> dict[str, Any]:
             "egpu_unbound",
             f"AMD eGPU {egpu.get('pci_addr')} present without amdgpu driver",
             action,
+            dedupe_window_s=120,
         )
 
     # 3. Experiment compute budget / stall check
@@ -93,6 +116,40 @@ def run_watchdog_check() -> dict[str, Any]:
                 record_watchdog_event("warn", "compute_budget_exceeded", action, "cancelled")
         except Exception:
             pass
+
+    # 4. Auto-start next queued experiment when idle and thermally safe
+    if not running and cpu_temp < 88.0 and gpu_temp < 85.0:
+        with db_session() as conn:
+            mode_row = conn.execute(
+                "SELECT value_json FROM lab_settings WHERE key='resource_mode'"
+            ).fetchone()
+            mode = json.loads(mode_row["value_json"]) if mode_row else "research"
+            mode_cfg = RESOURCE_MODES.get(mode, RESOURCE_MODES["research"])
+            if int(mode_cfg.get("max_concurrent_experiments", 0)) > 0:
+                egpu_clause = "" if mode_cfg.get("allow_egpu", True) else "AND use_egpu = 0"
+                next_exp = conn.execute(
+                    f"""
+                    SELECT id, title FROM experiments
+                    WHERE status = 'queued' AND locked = 1 {egpu_clause}
+                    ORDER BY priority DESC, id ASC LIMIT 1
+                    """
+                ).fetchone()
+            else:
+                next_exp = None
+        if next_exp:
+            try:
+                start_experiment(int(next_exp["id"]))
+                action = f"Auto-started queued experiment #{next_exp['id']} ({next_exp['title']})"
+                actions.append(action)
+                record_watchdog_event("info", "auto_started_experiment", action, "started")
+            except Exception as exc:
+                record_watchdog_event(
+                    "warn",
+                    "auto_start_failed",
+                    f"Failed auto-starting queued exp #{next_exp['id']}: {exc}",
+                    "skipped",
+                    dedupe_window_s=120,
+                )
 
     return {"checked_at": utc_now(), "actions": actions, "cpu_temp": cpu_temp, "gpu_temp": gpu_temp}
 

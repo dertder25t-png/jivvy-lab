@@ -56,6 +56,21 @@ def get_commit_diff(commit_hash: str) -> str:
     return res.stdout if res.returncode == 0 else res.stderr
 
 
+def get_working_diff(max_chars: int = 4000) -> dict[str, str]:
+    """Return uncommitted working-tree status, stat, and truncated patch for builder auditing."""
+    status_res = _run_git(["status", "--short"])
+    stat_res = _run_git(["diff", "--stat"])
+    patch_res = _run_git(["diff"])
+    patch = patch_res.stdout if patch_res.returncode == 0 else ""
+    if len(patch) > max_chars:
+        patch = patch[:max_chars] + "\n... [truncated]"
+    return {
+        "status": status_res.stdout.strip() if status_res.returncode == 0 else "",
+        "stat": stat_res.stdout.strip() if stat_res.returncode == 0 else "",
+        "patch": patch.strip(),
+    }
+
+
 def annotate_commit(
     commit_hash: str,
     reason: str,

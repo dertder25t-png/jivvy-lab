@@ -167,9 +167,18 @@ CREATE TABLE IF NOT EXISTS brain_sessions (
 """
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_def: str) -> None:
+    cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
+
+
 def init_db(db_path: Path | None = None) -> None:
     with db_session(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
+        _ensure_column(conn, "agent_runs", "model", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "agent_runs", "cache_read_tokens", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "agent_runs", "cache_creation_tokens", "INTEGER NOT NULL DEFAULT 0")
         today = date.today().isoformat()
         for cfg in DEFAULT_AGENT_CONFIGS:
             conn.execute(
