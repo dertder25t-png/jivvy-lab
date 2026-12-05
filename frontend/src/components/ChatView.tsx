@@ -12,7 +12,7 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import type { AgentConfig, ChatMessage, TelemetrySnapshot } from '../types';
 import {
@@ -56,6 +56,130 @@ const AGENT_BADGE: Record<string, { letter: string; label: string; dot: string; 
   claude: { letter: 'C', label: 'CLAUDE', dot: 'bg-amber-400', text: 'text-amber-400' },
   gemini: { letter: 'G', label: 'GEMINI', dot: 'bg-sky-400', text: 'text-sky-400' },
 };
+
+interface ChatMessageItemProps {
+  m: ChatMessage;
+  busy: boolean;
+  builderAgent: AgentChoice;
+  builderModel: string;
+  onDelegate: (msgId: number) => void;
+  onContinue: (agent: AgentChoice, content: string) => void;
+}
+
+const ChatMessageItem = memo(function ChatMessageItem({
+  m,
+  busy,
+  builderAgent,
+  builderModel,
+  onDelegate,
+  onContinue,
+}: ChatMessageItemProps) {
+  const meta = parseMeta(m.plan_json);
+  const trace = meta.trace || [];
+  const totalTok = (meta.tokens_in || 0) + (meta.tokens_out || 0);
+  const isUser = m.sender === 'user';
+
+  if (isUser) {
+    return (
+      <div className="flex flex-col items-end space-y-1.5">
+        <div className="max-w-[85%] rounded-2xl rounded-br-sm bg-zinc-800/85 px-4 py-2.5 text-[13px] leading-relaxed text-zinc-100 whitespace-pre-wrap break-words">
+          {m.content}
+        </div>
+        {meta.attachments && meta.attachments.length > 0 && (
+          <div className="flex flex-wrap justify-end gap-1.5">
+            {meta.attachments.map((a, idx) => (
+              <span
+                key={idx}
+                className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[10px] text-zinc-400"
+              >
+                <Paperclip className="h-2.5 w-2.5" />
+                {a.name}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const badge = AGENT_BADGE[m.sender] || {
+    letter: m.sender.slice(0, 1).toUpperCase(),
+    label: m.sender.toUpperCase(),
+    dot: 'bg-zinc-400',
+    text: 'text-zinc-300',
+  };
+
+  return (
+    <div className="group flex items-start gap-3">
+      <div
+        className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-zinc-800 bg-zinc-900 text-[11px] font-semibold text-zinc-200"
+        title={badge.label}
+      >
+        <span className={badge.text}>{badge.letter}</span>
+      </div>
+
+      <div className="min-w-0 flex-1 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="font-semibold text-zinc-200">{badge.label}</span>
+            {meta.role && <span className="text-zinc-500">{meta.role}</span>}
+            {meta.model && (
+              <span className="rounded bg-zinc-900 border border-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                {meta.model}
+              </span>
+            )}
+            {meta.duration_ms ? (
+              <span className="font-mono text-[10px] text-zinc-500">
+                {(meta.duration_ms / 1000).toFixed(1)}s
+              </span>
+            ) : null}
+            {totalTok > 0 && (
+              <span className="font-mono text-[10px] text-zinc-500">
+                {totalTok.toLocaleString()} tok
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 opacity-80 group-hover:opacity-100 transition">
+            {(meta.run_status === 'timeout' || meta.run_status === 'error') && !busy && (
+              <button
+                type="button"
+                onClick={() =>
+                  onContinue(
+                    (m.sender === 'claude' || m.sender === 'gemini' ? m.sender : 'agy') as AgentChoice,
+                    m.content
+                  )
+                }
+                className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-300 hover:bg-amber-500/20"
+              >
+                Continue
+              </button>
+            )}
+            <CopyButton text={m.content} />
+          </div>
+        </div>
+
+        <HandoffCard msg={m} meta={meta} />
+
+        {trace.length > 0 && (
+          <ToolTraceCollapsible trace={trace} defaultOpen={false} labelPrefix="Tool & Step Trace" />
+        )}
+
+        <MarkdownRenderer content={m.content} />
+
+        <BenchmarkCard content={m.content} />
+        <FileChangesCard trace={trace} content={m.content} />
+        <PlanApprovalCard
+          msg={m}
+          meta={meta}
+          busy={busy}
+          builderAgent={builderAgent}
+          builderModel={builderModel}
+          onDelegate={onDelegate}
+        />
+      </div>
+    </div>
+  );
+});
 
 const MENTION_AGENTS: Array<{ id: AgentChoice; label: string; desc: string }> = [
   { id: 'agy', label: '@agy', desc: 'Antigravity researcher & planner' },
@@ -175,6 +299,13 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
   const [liveStalled, setLiveStalled] = useState(false);
   const [steerBusy, setSteerBusy] = useState(false);
   const [error, setError] = useState('');
+  const [visibleCount, setVisibleCount] = useState(200);
+  const [contextBudget, setContextBudget] = useState<{
+    estimated_tokens: number;
+    token_limit: number;
+    pct_used: number;
+  } | null>(null);
+  const [compacting, setCompacting] = useState(false);
 
   // @mention autocomplete
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
@@ -216,13 +347,39 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
   }
 
   const loadSession = useCallback(async (targetSession: string) => {
-    const [msgs, sessList] = await Promise.all([
+    const [msgs, sessList, budget] = await Promise.all([
       api<ChatMessage[]>(`/api/chat?session_id=${encodeURIComponent(targetSession)}`),
       api<ChatSessionInfo[]>('/api/chat/sessions').catch(() => []),
+      api<{ estimated_tokens: number; token_limit: number; pct_used: number }>(
+        `/api/chat/context-budget?session_id=${encodeURIComponent(targetSession)}`
+      ).catch(() => null),
     ]);
     setMessages(msgs);
     setSessions(sessList);
+    setVisibleCount(200);
+    if (budget) setContextBudget(budget);
   }, []);
+
+  const compactSession = useCallback(async () => {
+    setCompacting(true);
+    setError('');
+    try {
+      await api('/api/chat/compact', {
+        method: 'POST',
+        body: JSON.stringify({ session_id: sessionId, token_limit: 16000, force: true }),
+      });
+      await loadSession(sessionId);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setCompacting(false);
+    }
+  }, [sessionId, loadSession]);
+
+  const visibleMessages = useMemo(
+    () => (messages.length > visibleCount ? messages.slice(-visibleCount) : messages),
+    [messages, visibleCount]
+  );
 
   const refreshActiveJobs = useCallback(async () => {
     const jobs = await api<ActiveChatJob[]>('/api/chat/jobs/active').catch(() => []);
@@ -682,6 +839,9 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
               onChangeBuilderEffort={setBuilderEffort}
               onRefreshModels={refreshModels}
               refreshingModels={refreshingModels}
+              contextBudget={contextBudget}
+              onCompactSession={compactSession}
+              compacting={compacting}
             />
           </div>
 
@@ -795,115 +955,30 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
                 </div>
               </div>
             ) : (
-              messages.map((m) => {
-                const meta = parseMeta(m.plan_json);
-                const trace = meta.trace || [];
-                const totalTok = (meta.tokens_in || 0) + (meta.tokens_out || 0);
-                const isUser = m.sender === 'user';
-
-                if (isUser) {
-                  return (
-                    <div key={m.id} className="flex flex-col items-end space-y-1.5">
-                      <div className="max-w-[85%] rounded-2xl rounded-br-sm bg-zinc-800/85 px-4 py-2.5 text-[13px] leading-relaxed text-zinc-100 whitespace-pre-wrap break-words">
-                        {m.content}
-                      </div>
-                      {meta.attachments && meta.attachments.length > 0 && (
-                        <div className="flex flex-wrap justify-end gap-1.5">
-                          {meta.attachments.map((a, idx) => (
-                            <span
-                              key={idx}
-                              className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[10px] text-zinc-400"
-                            >
-                              <Paperclip className="h-2.5 w-2.5" />
-                              {a.name}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  );
-                }
-
-                const badge = AGENT_BADGE[m.sender] || {
-                  letter: m.sender.slice(0, 1).toUpperCase(),
-                  label: m.sender.toUpperCase(),
-                  dot: 'bg-zinc-400',
-                  text: 'text-zinc-300',
-                };
-
-                return (
-                  <div key={m.id} className="group flex items-start gap-3">
-                    <div
-                      className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-zinc-800 bg-zinc-900 text-[11px] font-semibold text-zinc-200"
-                      title={badge.label}
+              <>
+                {messages.length > visibleMessages.length && (
+                  <div className="flex justify-center pb-2">
+                    <button
+                      type="button"
+                      onClick={() => setVisibleCount((c) => c + 200)}
+                      className="rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
                     >
-                      <span className={badge.text}>{badge.letter}</span>
-                    </div>
-
-                    <div className="min-w-0 flex-1 space-y-2.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                          <span className="font-semibold text-zinc-200">{badge.label}</span>
-                          {meta.role && (
-                            <span className="text-zinc-500">{meta.role}</span>
-                          )}
-                          {meta.model && (
-                            <span className="rounded bg-zinc-900 border border-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-                              {meta.model}
-                            </span>
-                          )}
-                          {meta.duration_ms ? (
-                            <span className="font-mono text-[10px] text-zinc-500">
-                              {(meta.duration_ms / 1000).toFixed(1)}s
-                            </span>
-                          ) : null}
-                          {totalTok > 0 && (
-                            <span className="font-mono text-[10px] text-zinc-500">
-                              {totalTok.toLocaleString()} tok
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-1.5 opacity-80 group-hover:opacity-100 transition">
-                          {(meta.run_status === 'timeout' || meta.run_status === 'error') && !busy && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                continueInterrupted(
-                                  (m.sender === 'claude' || m.sender === 'gemini' ? m.sender : 'agy') as AgentChoice,
-                                  m.content
-                                )
-                              }
-                              className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-300 hover:bg-amber-500/20"
-                            >
-                              Continue
-                            </button>
-                          )}
-                          <CopyButton text={m.content} />
-                        </div>
-                      </div>
-
-                      <HandoffCard msg={m} meta={meta} />
-
-                      {trace.length > 0 && (
-                        <ToolTraceCollapsible trace={trace} defaultOpen={false} labelPrefix="Tool & Step Trace" />
-                      )}
-
-                      <MarkdownRenderer content={m.content} />
-
-                      <BenchmarkCard content={m.content} />
-                      <FileChangesCard trace={trace} content={m.content} />
-                      <PlanApprovalCard
-                        msg={m}
-                        meta={meta}
-                        busy={busy}
-                        builderAgent={builderAgent}
-                        builderModel={agentModels[builderAgent]}
-                        onDelegate={delegate}
-                      />
-                    </div>
+                      Load earlier ({messages.length - visibleMessages.length} hidden)
+                    </button>
                   </div>
-                );
-              })
+                )}
+                {visibleMessages.map((m) => (
+                  <ChatMessageItem
+                    key={m.id}
+                    m={m}
+                    busy={busy}
+                    builderAgent={builderAgent}
+                    builderModel={agentModels[builderAgent]}
+                    onDelegate={delegate}
+                    onContinue={continueInterrupted}
+                  />
+                ))}
+              </>
             )}
 
             {/* Live Streaming Turn */}

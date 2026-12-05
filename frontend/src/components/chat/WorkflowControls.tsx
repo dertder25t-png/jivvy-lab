@@ -26,6 +26,9 @@ interface WorkflowControlsProps {
   onChangeBuilderEffort?: (effort: '' | 'low' | 'medium' | 'high') => void;
   onRefreshModels?: () => void;
   refreshingModels?: boolean;
+  contextBudget?: { estimated_tokens: number; token_limit: number; pct_used: number } | null;
+  onCompactSession?: () => void;
+  compacting?: boolean;
 }
 
 const CHAT_PRESETS: WorkflowPresetId[] = ['chat', 'research', 'audit'];
@@ -49,6 +52,9 @@ export function WorkflowControls({
   onChangeBuilderEffort,
   onRefreshModels,
   refreshingModels = false,
+  contextBudget = null,
+  onCompactSession,
+  compacting = false,
 }: WorkflowControlsProps) {
   const [builderOpen, setBuilderOpen] = useState(false);
   const [customModelMode, setCustomModelMode] = useState<{ primary: boolean; builder: boolean }>({
@@ -257,6 +263,39 @@ export function WorkflowControls({
             <Settings2 className="h-3.5 w-3.5" />
           )}
         </button>
+
+        {contextBudget && (
+          <div
+            className="hidden sm:flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-[10px]"
+            title={`Estimated ${contextBudget.estimated_tokens.toLocaleString()} / ${contextBudget.token_limit.toLocaleString()} tokens`}
+          >
+            <span className="text-zinc-500">Ctx</span>
+            <div className="h-1.5 w-14 overflow-hidden rounded-full bg-zinc-800">
+              <div
+                className={`h-full transition-all ${
+                  contextBudget.pct_used >= 80
+                    ? 'bg-red-400'
+                    : contextBudget.pct_used >= 50
+                      ? 'bg-amber-400'
+                      : 'bg-emerald-400'
+                }`}
+                style={{ width: `${Math.min(100, Math.max(2, contextBudget.pct_used))}%` }}
+              />
+            </div>
+            <span className="font-mono text-zinc-300">{Math.round(contextBudget.pct_used)}%</span>
+            {onCompactSession && (
+              <button
+                type="button"
+                onClick={onCompactSession}
+                disabled={compacting}
+                className="ml-0.5 rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                title="Summarize older turns and reset active thread"
+              >
+                {compacting ? '...' : 'Compact'}
+              </button>
+            )}
+          </div>
+        )}
 
         {builderOpen && (
           <div className="absolute right-0 sm:left-0 sm:right-auto top-full mt-1.5 z-30 w-72 rounded-xl border border-zinc-800 bg-zinc-950 p-3 shadow-2xl space-y-3">

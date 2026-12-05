@@ -1,0 +1,21 @@
+{
+  "id": 41,
+  "title": "[StreamCoder] Control: Vulkan plain, 25-task slice, commit 5318e0b",
+  "script_path": "experiments/streamcoder_runner.py",
+  "args": [
+    "--label",
+    "vulkan-plain-slice25-control",
+    "--mode",
+    "plain",
+    "--backend",
+    "vulkan",
+    "--slice",
+    "25"
+  ],
+  "spec": {},
+  "compute_budget_s": 1800,
+  "spec_hash": "c51890bdd5972686c5b4fb1ccb730913b69730863da069881999d20600871dbc",
+  "benchmark_hash": "667bdc5fc03d356c606f7edc46649bc29fbe8ea4042a946a0aa1043cbbdc936d",
+  "approved_by": "claude-for-user",
+  "locked_at": "2026-12-05T03:12:29.669982+00:00"
+}

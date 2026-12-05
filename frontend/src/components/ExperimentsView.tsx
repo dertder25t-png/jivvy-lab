@@ -31,6 +31,24 @@ export function ExperimentsView() {
     load().catch((e) => setError(String(e)));
   }, []);
 
+  useEffect(() => {
+    if (!logView) return;
+    const targetId = logView.id;
+    const es = new EventSource('/api/telemetry/sse?interval_ms=350');
+    es.addEventListener('telemetry', (ev) => {
+      try {
+        const data = JSON.parse((ev as MessageEvent).data);
+        const match = (data.active_logs || []).find((l: { experiment_id?: number; tail?: string }) => l.experiment_id === targetId);
+        if (match && match.tail) {
+          setLogView((prev) => (prev && prev.id === targetId ? { id: targetId, text: match.tail } : prev));
+        }
+      } catch {
+        // ignore
+      }
+    });
+    return () => es.close();
+  }, [logView?.id]);
+
   async function createExp(e: React.FormEvent) {
     e.preventDefault();
     setError('');

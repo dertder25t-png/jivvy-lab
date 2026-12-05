@@ -148,6 +148,28 @@ def get_telemetry_snapshot() -> dict[str, Any]:
     }
 
 
+def get_active_run_logs(experiments: list[dict[str, Any]], tail_lines: int = 10) -> list[dict[str, Any]]:
+    """Collect compact log tails for active/running experiments for SSE batching."""
+    logs: list[dict[str, Any]] = []
+    for exp in experiments:
+        lp = exp.get("log_path") or ""
+        tail = ""
+        if lp:
+            p = Path(lp)
+            if p.exists() and p.is_file():
+                try:
+                    tail = "\n".join(p.read_text(errors="replace").splitlines()[-tail_lines:])
+                except OSError:
+                    tail = ""
+        logs.append({
+            "experiment_id": exp.get("id"),
+            "title": exp.get("title", ""),
+            "status": exp.get("status", ""),
+            "tail": tail,
+        })
+    return logs
+
+
 def run_egpu_recover() -> dict[str, Any]:
     script = shutil.which("egpu-recover")
     if not script:

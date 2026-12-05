@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+import hashlib
 import json
 import re
 import threading
@@ -281,6 +283,98 @@ def _evaluate_watchers_locked(
 
 
 _WATCHER_CALLBACK: Callable[[dict[str, Any], str], Any] | None = None
+
+FORCED_PIVOT_MESSAGE = (
+    "SYSTEM_FORCED_PIVOT: Loop or zero-progress stall detected. "
+    "Stop repeating the same failing command or zero-diff turn. "
+    "Inspect ONLY the specific failing assertion/error line, state your hypothesis in one sentence, "
+    "and try a genuinely different approach."
+)
+
+_TASK_LOOP_LOCK = threading.Lock()
+_TASK_LOOP_STATE: dict[str, dict[str, deque[Any]]] = {}
+
+
+def _get_task_window(task_id: str) -> dict[str, deque[Any]]:
+    state = _TASK_LOOP_STATE.get(task_id)
+    if state is None:
+        state = {
+            "steps": deque(maxlen=3),
+            "diffs": deque(maxlen=3),
+        }
+        _TASK_LOOP_STATE[task_id] = state
+    return state
+
+
+def record_task_step(
+    task_id: str,
+    command: str = "",
+    tool_name: str = "",
+    success: bool = True,
+    diff_size: int | None = None,
+) -> dict[str, Any]:
+    """Track last 3 tool/command hashes and diff sizes per active task; trigger forced pivot on loop/stall."""
+    raw_sig = f"{tool_name}:{command}".strip(":")
+    cmd_hash = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:16] if raw_sig else ""
+
+    reason = ""
+    with _TASK_LOOP_LOCK:
+        win = _get_task_window(task_id)
+        if cmd_hash:
+            win["steps"].append((cmd_hash, bool(success)))
+        if diff_size is not None:
+            win["diffs"].append(int(diff_size))
+
+        steps = list(win["steps"])
+        diffs = list(win["diffs"])
+
+        if len(steps) >= 2 and not steps[-1][1] and not steps[-2][1] and steps[-1][0] == steps[-2][0]:
+            reason = f"repeated failing command ({steps[-1][0]})"
+        elif len(diffs) >= 2 and diffs[-1] == 0 and diffs[-2] == 0:
+            reason = "zero file diff across 2 consecutive turns"
+
+    if reason:
+        try:
+            record_watchdog_event(
+                "warn",
+                "agent_loop_detected",
+                f"Task {task_id}: {reason}",
+                "forced_pivot",
+                dedupe_window_s=30,
+            )
+        except Exception:
+            pass
+        return {
+            "interrupt": True,
+            "reason": reason,
+            "message": FORCED_PIVOT_MESSAGE,
+            "recent_hashes": [h for h, _ in steps],
+            "recent_diffs": diffs,
+        }
+
+    return {
+        "interrupt": False,
+        "reason": "",
+        "message": "",
+        "recent_hashes": [h for h, _ in steps],
+        "recent_diffs": diffs,
+    }
+
+
+def get_task_steps(task_id: str) -> dict[str, Any]:
+    with _TASK_LOOP_LOCK:
+        win = _TASK_LOOP_STATE.get(task_id)
+        if not win:
+            return {"recent_hashes": [], "recent_diffs": []}
+        return {
+            "recent_hashes": [h for h, _ in win["steps"]],
+            "recent_diffs": list(win["diffs"]),
+        }
+
+
+def clear_task_steps(task_id: str) -> None:
+    with _TASK_LOOP_LOCK:
+        _TASK_LOOP_STATE.pop(task_id, None)
 
 
 def set_watcher_callback(cb: Callable[[dict[str, Any], str], Any] | None) -> None:

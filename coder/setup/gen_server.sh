@@ -27,11 +27,16 @@ LIBS="$(cd "$(dirname "$SERVER")" && pwd)"
 # (67 -> 300-440 t/s, measured 2026-12-04). Turn them off for ROCm only. Override with ROCM_CTXCP=<n>.
 ROCM=()
 [[ "${DEVICE:-Vulkan1}" == ROCm* ]] && ROCM=(-ctxcp "${ROCM_CTXCP:-0}")
+# KV-cache quantization (default enabled to reduce VRAM footprint; set KV_CACHE_QUANT=0 to disable).
+KV_CACHE_ARGS=()
+if [ "${KV_CACHE_QUANT:-1}" != "0" ]; then
+  KV_CACHE_ARGS=(-ctk "${KV_CACHE_TYPE_K:-q8_0}" -ctv "${KV_CACHE_TYPE_V:-q8_0}")
+fi
 systemd-run --user --quiet --collect --unit=sc-gen --slice=streamcoder.slice \
   -p MemoryMax="$MEM" -p MemorySwapMax=0 -p TasksMax=256 -p RuntimeMaxSec=12h \
   --working-directory="$PWD" "${HSA[@]}" --setenv=LD_LIBRARY_PATH="$LIBS" \
   "$SERVER" -m "models/$FILE" -lm dio \
-  -cram "${CRAM:-512}" --device "${DEVICE:-Vulkan1}" -ngl 99 -c "${CTX:-8192}" -fa on --port 8080 "${ROCM[@]}" ${EXTRA:-}
+  -cram "${CRAM:-512}" --device "${DEVICE:-Vulkan1}" -ngl 99 -c "${CTX:-8192}" -fa on --port 8080 "${ROCM[@]}" "${KV_CACHE_ARGS[@]}" ${EXTRA:-}
 for i in $(seq 1 180); do
   if curl -sf http://127.0.0.1:8080/health >/dev/null; then echo "sc-gen up ($FILE, cap $MEM)"; exit 0; fi
   systemctl --user is-active --quiet sc-gen || { echo "sc-gen died:"; journalctl --user -u sc-gen -n 15 --no-pager; exit 1; }

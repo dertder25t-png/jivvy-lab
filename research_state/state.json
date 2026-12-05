@@ -1,12 +1,19 @@
 {
-  "updated_at": "2026-12-05T02:56:38.733474+00:00",
+  "updated_at": "2026-12-05T04:53:24.272828+00:00",
   "resource_mode": "research",
   "experiment_counts": {
     "cancelled": 1,
-    "completed": 34,
+    "completed": 35,
     "failed": 2
   },
   "recent_experiments": [
+    {
+      "id": 41,
+      "title": "[StreamCoder] Control: Vulkan plain, 25-task slice, commit 5318e0b",
+      "status": "completed",
+      "spec_hash": "c51890bdd5972686c5b4fb1ccb730913b69730863da069881999d20600871dbc",
+      "metrics_json": "{\"date\": \"2026-12-04 21:29\", \"label\": \"vulkan-plain-slice25-control\", \"model\": \"gemma4\", \"model_file\": \"gemma-4-12b-it-qat-q4_0.gguf\", \"mode\": \"plain\", \"tasks\": 25, \"pass_rate\": 0.64, \"easy\": 0.867, \"hard\": 0.3, \"typescript\": 0.667, \"react\": 0.875, \"node\": 0.375, \"avg_seconds\": 29.3, \"tokens_per_sec\": 29.5, \"peak_vram_mb\": 7873, \"fail_categories\": {\"timeout\": 1, \"type-error\": 2, \"test-fail\": 6}, \"commit\": \"5318e0b\", \"details\": \"results/20261204-2129_gemma4.jsonl\", \"git_commit\": \"5318e0b\", \"git_dirty\": false, \"llm_s\": 29.3, \"harness_s\": 12.55, \"wall_s\": 41.88, \"backend\": \"vulkan\", \"backend_info\": {\"backend\": \"vulkan\", \"device\": \"Vulkan1\", \"llama_cpp\": \"b1-0ac39e4\", \"rocm_version\": null}, \"slice\": 25, \"speed\": {\"mean_s\": 29.3, \"p50_s\": 23.31, \"p95_s\": 70.37, \"ttft_ms_mean\": 1398.5, \"ttft_ms_p50\": 1260.1, \"decode_tok_s\": 31.2, \"accept\": 0.787, \"median_out_tokens\": 607, \"peak_vram_mb\": 7873, \"peak_host_mb\": 2146, \"peak_host_anon_mb\": 1879, \"first_answer_pass\": 13, \"tasks\": 25, \"first_answer_s\": 23.78, \"repaired\": 6, \"capped\": 1, \"grade_extra_s\": 5.09}}"
+    },
     {
       "id": 40,
       "title": "[StreamCoder] T2 Vulkan cond-think768, 25-task slice (rerun of #38, idle GPU)",
@@ -33,13 +40,6 @@
       "title": "[StreamCoder] T1 ROCm plain, 25-task slice (-fa off, 6G cap)",
       "status": "cancelled",
       "spec_hash": "034e4fdfb066311783150ea3da2f14311e36dfc15dc963fb66333b7567dbdc9c",
-      "metrics_json": "{}"
-    },
-    {
-      "id": 36,
-      "title": "[StreamCoder] T1 ROCm plain, 25-task slice (-fa off)",
-      "status": "failed",
-      "spec_hash": "42955577242062267149d0d780d32cb61e2f58d2dad9e05a20677b1f641ea626",
       "metrics_json": "{}"
     }
   ],

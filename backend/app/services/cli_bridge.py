@@ -11,8 +11,9 @@ from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
-from ..config import AGENT_ADD_DIRS, CODER_DIR, HIDDEN_EVALS_DIR, RESOURCE_MODES, ROOT_DIR, SHARED_STATE_PATH
+from ..config import AGENT_ADD_DIRS, CODER_DIR, HIDDEN_EVALS_DIR, LOGS_DIR, RESOURCE_MODES, ROOT_DIR, SHARED_STATE_PATH
 from ..db import db_session, utc_now
 
 
@@ -429,6 +430,55 @@ def _build_cli_command(
     return cmd, full_prompt
 
 
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+_PASSING_TEST_LINE_RE = re.compile(
+    r"^\s*(?:(?:✓|√|✔)\s+.*|\S+::\S+.*\s+PASSED(?:\s+\[\s*\d+%\])?|PASSED\s+\S+::\S+.*|ok\s+\d+\s+-\s+.*|---\s+PASS:\s+.*)$"
+)
+
+
+def strip_ansi_and_progress(text: str) -> str:
+    """Strip ANSI escape codes, carriage-return progress bars, and verbose passing-test lines."""
+    if not text:
+        return ""
+    normalized = _ANSI_RE.sub("", text.replace("\r\n", "\n"))
+    cleaned: list[str] = []
+    for line in normalized.split("\n"):
+        if "\r" in line:
+            line = line.split("\r")[-1]
+        if _PASSING_TEST_LINE_RE.match(line):
+            continue
+        cleaned.append(line)
+    return "\n".join(cleaned)
+
+
+def truncate_subprocess_output(
+    raw_text: str,
+    exit_code: int = 0,
+    log_dir: Path | None = None,
+    prefix: str = "cli_output",
+) -> str:
+    """Clean subprocess output and cap to first 15 + last 25 lines, writing full raw log to disk."""
+    cleaned = strip_ansi_and_progress(raw_text)
+    lines = cleaned.splitlines()
+    if len(lines) <= 40:
+        return cleaned
+
+    target_dir = log_dir or LOGS_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    log_path = target_dir / f"{prefix}_{int(time.time() * 1000)}_{uuid4().hex[:8]}.log"
+    log_path.write_text(raw_text, encoding="utf-8", errors="replace")
+
+    head = lines[:15]
+    tail = lines[-25:]
+    omitted = len(lines) - 40
+    return "\n".join([
+        *head,
+        f"[... {omitted} lines omitted ...]",
+        *tail,
+        f"[exit_code={exit_code} | full_log={log_path}]",
+    ])
+
+
 def _summarize_tool_input(inp: Any) -> str:
     if isinstance(inp, str):
         return inp[:160]
@@ -451,7 +501,8 @@ def parse_stream_event(line: str) -> list[dict[str, Any]]:
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
-        return [{"type": "log", "text": raw[:300]}]
+        cleaned_raw = strip_ansi_and_progress(raw).strip()
+        return [{"type": "log", "text": cleaned_raw[:300]}] if cleaned_raw else []
 
     if not isinstance(data, dict):
         return []
@@ -501,7 +552,7 @@ def parse_stream_event(line: str) -> list[dict[str, Any]]:
         events.append({
             "type": "tool_result",
             "name": str(data.get("name") or data.get("tool_name") or "tool"),
-            "detail": str(out)[:180],
+            "detail": strip_ansi_and_progress(str(out))[:180],
         })
         return events
 
@@ -640,7 +691,11 @@ def invoke_cli_agent(
         )
         raw_out = proc.stdout.strip() or proc.stderr.strip()
         parsed_text, parsed_in, parsed_out, conv_id = _extract_tokens_and_text(raw_out)
-        output_text = parsed_text
+        output_text = (
+            truncate_subprocess_output(parsed_text, exit_code=proc.returncode, prefix=f"{agent}_run")
+            if parsed_text
+            else ""
+        )
         if parsed_in > 0:
             tokens_in = parsed_in
         tokens_out = parsed_out
@@ -749,6 +804,7 @@ def invoke_cli_agent_stream(
         finally:
             line_queue.put(None)
 
+    ret_code = 0
     try:
         proc = subprocess.Popen(
             cmd,
@@ -831,6 +887,7 @@ def invoke_cli_agent_stream(
                     raw_logs.append(evt["text"])
                 emit(evt)
         ret = proc.wait(timeout=5)
+        ret_code = ret
         if status == "success" and ret != 0:
             status = "error"
     except subprocess.TimeoutExpired:
@@ -841,7 +898,14 @@ def invoke_cli_agent_stream(
         status = "error"
         raw_logs.append(str(exc))
 
-    output_text = (final_result or "".join(text_chunks) or "\n".join(raw_logs)).strip()
+    if final_result or text_chunks:
+        output_text = (final_result or "".join(text_chunks)).strip()
+    elif raw_logs:
+        output_text = truncate_subprocess_output(
+            "\n".join(raw_logs), exit_code=ret_code, prefix=f"{agent}_stream"
+        ).strip()
+    else:
+        output_text = ""
     if status == "cancelled":
         output_text = output_text or f"[{agent.upper()} run cancelled by user]"
     elif status == "timeout":

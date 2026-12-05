@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..config import LOCKED_SPECS_DIR, LOGS_DIR, RESOURCE_MODES, ROOT_DIR
+from ..config import LOCKED_SPECS_DIR, LOGS_DIR, RESOURCE_MODES, ROOT_DIR, SHARED_STATE_PATH
 from ..db import db_session, sync_shared_state, utc_now
 from .cli_bridge import resolve_cli
 from .hardware import get_amd_egpu_status
@@ -309,3 +309,194 @@ def cancel_experiment(exp_id: int) -> dict[str, Any]:
             timer.start()
     sync_shared_state()
     return {"id": exp_id, "status": "cancelled"}
+
+
+def _load_active_locked_spec(task_id: int | str | None = None) -> dict[str, Any]:
+    """Load the locked spec for task_id or the most recently updated exp_*.json."""
+    if task_id is not None:
+        candidate = LOCKED_SPECS_DIR / f"exp_{task_id}.json"
+        if candidate.exists():
+            try:
+                return json.loads(candidate.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+    if not LOCKED_SPECS_DIR.exists():
+        return {}
+    specs = sorted(LOCKED_SPECS_DIR.glob("exp_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for p in specs[:3]:
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+    return {}
+
+
+def build_state_header(
+    task_id: int | str | None = None,
+    recent_actions: list[str] | None = None,
+    next_milestone: str = "",
+    max_tokens: int = 300,
+) -> str:
+    """Build a deterministic <300-token State Header from state.json and active locked_specs."""
+    state: dict[str, Any] = {}
+    if SHARED_STATE_PATH.exists():
+        try:
+            state = json.loads(SHARED_STATE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            state = {}
+
+    recent_exps = state.get("recent_experiments") or []
+    active_exp = next((e for e in recent_exps if e.get("status") in ("running", "queued")), None)
+    eff_task_id = task_id if task_id is not None else (active_exp.get("id") if active_exp else None)
+    locked = _load_active_locked_spec(eff_task_id)
+
+    tid_str = str(eff_task_id if eff_task_id is not None else locked.get("id") or "none")
+    title = str(locked.get("title") or (active_exp.get("title") if active_exp else "") or "idle")[:70]
+
+    constraints: list[str] = []
+    if locked:
+        if locked.get("spec_hash"):
+            constraints.append(f"spec={str(locked['spec_hash'])[:10]}")
+        if locked.get("script_path"):
+            constraints.append(f"script={locked['script_path']}")
+        if locked.get("compute_budget_s"):
+            constraints.append(f"budget={locked['compute_budget_s']}s")
+        if locked.get("args"):
+            constraints.append("args=" + " ".join(str(a) for a in locked["args"][:6]))
+    constraints_str = "; ".join(constraints) or f"mode={state.get('resource_mode', 'research')}"
+
+    if recent_actions:
+        actions = [str(a).strip()[:80] for a in recent_actions[-3:] if str(a).strip()]
+    else:
+        actions = [
+            f"exp#{e.get('id')}[{e.get('status')}] {str(e.get('title') or '')[:45]}"
+            for e in recent_exps[:3]
+        ]
+    actions_str = " | ".join(actions) or "none"
+
+    milestone = next_milestone.strip()
+    if not milestone:
+        if active_exp:
+            milestone = f"finish exp#{active_exp.get('id')} ({active_exp.get('status')})"
+        else:
+            milestone = "propose or run next verified experiment"
+
+    header = (
+        "STATE_HEADER:\n"
+        f"- task_id: {tid_str} ({title})\n"
+        f"- locked_constraints: {constraints_str}\n"
+        f"- last_3_actions: {actions_str}\n"
+        f"- next_milestone: {milestone[:120]}"
+    )
+    max_chars = max(120, max_tokens * 4 - 4)
+    if len(header) > max_chars:
+        header = header[: max_chars - 3] + "..."
+    return header
+
+
+def _summarize_turns_to_bullets(messages: list[dict[str, Any]], max_bullets: int = 5) -> list[str]:
+    """Deterministically condense older chat turns into at most 5 decisions_and_findings bullets."""
+    bullets: list[str] = []
+    seen: set[str] = set()
+    for msg in reversed(messages):
+        content = " ".join((msg.get("content") or "").split())
+        if not content:
+            continue
+        sender = str(msg.get("sender") or "agent")
+        snippet = content[:140]
+        if snippet in seen:
+            continue
+        seen.add(snippet)
+        bullets.append(f"- [{sender}] {snippet}")
+        if len(bullets) >= max_bullets:
+            break
+    bullets.reverse()
+    return bullets or ["- No prior decisions recorded."]
+
+
+def estimate_session_tokens(session_id: str) -> int:
+    with db_session() as conn:
+        rows = conn.execute(
+            "SELECT content FROM chat_messages WHERE session_id = ?",
+            (session_id,),
+        ).fetchall()
+    return sum(max(1, len(r["content"] or "") // 4) for r in rows if (r["content"] or "").strip())
+
+
+def check_and_compact_session(
+    session_id: str,
+    token_limit: int = 16000,
+    task_id: int | str | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """If estimated session tokens exceed 50% of limit (or force=True), compact older turns and reset thread."""
+    with db_session() as conn:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, sender, content, plan_json, plan_status, created_at FROM chat_messages WHERE session_id = ? ORDER BY id ASC",
+                (session_id,),
+            ).fetchall()
+        ]
+
+    used_tokens = sum(max(1, len(r["content"] or "") // 4) for r in rows if (r["content"] or "").strip())
+    pct_used = round((used_tokens / max(1, token_limit)) * 100.0, 1)
+    header = build_state_header(task_id=task_id)
+
+    if not force and used_tokens <= (token_limit * 0.5):
+        return {
+            "compacted": False,
+            "estimated_tokens": used_tokens,
+            "token_limit": token_limit,
+            "pct_used": pct_used,
+            "state_header": header,
+            "reset_thread": False,
+        }
+
+    older = rows[:-2] if len(rows) > 2 else rows
+    kept = rows[-2:] if len(rows) > 2 else []
+    bullets = _summarize_turns_to_bullets(older, max_bullets=5)
+    summary_block = (
+        f"{header}\n\n"
+        "decisions_and_findings:\n" + "\n".join(bullets)
+    )
+
+    with db_session() as conn:
+        if older:
+            older_ids = [int(r["id"]) for r in older]
+            placeholders = ",".join("?" for _ in older_ids)
+            conn.execute(f"DELETE FROM chat_messages WHERE id IN ({placeholders})", older_ids)
+        # Clear CLI conversation_id on kept messages so the active thread resets with the compacted summary
+        for r in kept:
+            try:
+                meta = json.loads(r.get("plan_json") or "{}")
+            except Exception:
+                meta = {}
+            if isinstance(meta, dict) and meta.get("conversation_id"):
+                meta.pop("conversation_id", None)
+                conn.execute("UPDATE chat_messages SET plan_json = ? WHERE id = ?", (json.dumps(meta), r["id"]))
+
+        conn.execute(
+            """
+            INSERT INTO chat_messages (session_id, sender, content, plan_json, plan_status, created_at)
+            VALUES (?, 'system', ?, ?, 'none', ?)
+            """,
+            (
+                session_id,
+                summary_block,
+                json.dumps({"compacted": True, "decisions_and_findings": bullets}),
+                utc_now(),
+            ),
+        )
+
+    new_tokens = estimate_session_tokens(session_id)
+    return {
+        "compacted": True,
+        "estimated_tokens": new_tokens,
+        "previous_tokens": used_tokens,
+        "token_limit": token_limit,
+        "pct_used": round((new_tokens / max(1, token_limit)) * 100.0, 1),
+        "decisions_and_findings": bullets,
+        "state_header": header,
+        "reset_thread": True,
+    }
