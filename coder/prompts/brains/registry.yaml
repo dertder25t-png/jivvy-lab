@@ -1,0 +1,9 @@
+# Domain "brains": a task-agnostic playbook appended after the system prompt, whose KV state is pre-warmed once and
+# restored per request from RAM (src/brains.py). lora_path / lora_scale are the hook for future per-domain adapters:
+# set lora_path to a GGUF adapter and start the server with the flags from `python -m src.brains lora-flags`.
+slot_dir: /dev/shm/sc-brains        # tmpfs; the server needs --slot-save-path pointing here
+brains:
+  ts:      {playbook: ts.md,      lora_path: null, lora_scale: 1.0}
+  react:   {playbook: react.md,   lora_path: null, lora_scale: 1.0}
+  node:    {playbook: node.md,    lora_path: null, lora_scale: 1.0}
+  general: {playbook: general.md, lora_path: null, lora_scale: 1.0}

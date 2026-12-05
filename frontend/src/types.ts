@@ -140,3 +140,112 @@ export interface WatchdogEvent {
   resolved: number;
   created_at: string;
 }
+
+export interface BrainLayerSummary {
+  name: string;
+  mean: number;
+  std: number;
+  l2_norm: number;
+  sparsity: number;
+  histogram: number[];
+  top_neurons: number[];
+}
+
+export interface BrainDecisionStep {
+  step: number;
+  tokens: string[];
+  chosen_action: string;
+  target_action: string | null;
+  correct: boolean | null;
+  oracle_reason: string;
+  value_estimate: number;
+  entropy: number;
+  logit_margin: number;
+  action_probs: Record<string, number>;
+  action_logits: Record<string, number>;
+  token_saliency: Record<string, number>;
+  attention: {
+    layer_0: number[][][];
+    layer_1: number[][][];
+  };
+  layers: BrainLayerSummary[];
+  narrative: string;
+}
+
+export interface BrainTrainingPoint {
+  epoch: number;
+  loss: number;
+  policy_loss: number;
+  value_loss: number;
+  accuracy: number;
+  entropy: number;
+  grad_norm: number;
+}
+
+export interface BrainTrace {
+  title: string;
+  architecture: {
+    model_class: string;
+    d_model: number;
+    n_heads: number;
+    n_layers: number;
+    vocab_size: number;
+    n_actions: number;
+    params_count: number;
+    device: string;
+    actions: string[];
+    vocab: string[];
+  };
+  training_curve: BrainTrainingPoint[];
+  eval_accuracy: number;
+  avg_entropy: number;
+  steps: BrainDecisionStep[];
+}
+
+export interface BrainSessionSummary {
+  id: number;
+  title: string;
+  model_name: string;
+  params_count: number;
+  epochs: number;
+  final_accuracy: number;
+  final_loss: number;
+  avg_entropy: number;
+  device: string;
+  created_at: string;
+}
+
+export interface BrainSessionDetail extends BrainSessionSummary {
+  trace: BrainTrace;
+}
+
+export interface LiveBrainEvent {
+  kind: 'thought' | 'decision' | 'metric' | 'error';
+  line?: number;
+  label: string;
+  text: string;
+  data?: Record<string, unknown>;
+}
+
+export interface LiveBrainRun {
+  id: number;
+  title: string;
+  status: string;
+  hypothesis: string;
+  model: string;
+  mode: string;
+  use_egpu: boolean;
+  started_at: string | null;
+  finished_at: string | null;
+  elapsed_s: number | null;
+  metrics: Record<string, unknown>;
+  events: LiveBrainEvent[];
+  raw_tail: string[];
+  total_lines_scanned: number;
+}
+
+export interface LiveBrainRunsResponse {
+  has_active: boolean;
+  active: LiveBrainRun[];
+  recent: LiveBrainRun[];
+}

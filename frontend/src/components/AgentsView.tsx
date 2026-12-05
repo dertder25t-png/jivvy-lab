@@ -8,6 +8,7 @@ export function AgentsView() {
   const [runs, setRuns] = useState<AgentRun[]>([]);
   const [tools, setTools] = useState<Record<string, CliToolStatus>>({});
   const [testAgent, setTestAgent] = useState('gemini');
+  const [testConvId, setTestConvId] = useState('');
   const [testPrompt, setTestPrompt] = useState('Reply with OK and your model role in one sentence.');
   const [testOut, setTestOut] = useState('');
   const [busy, setBusy] = useState(false);
@@ -50,16 +51,20 @@ export function AgentsView() {
     setBusy(true);
     setTestOut('');
     try {
-      const res = await api<{ status: string; output: string; duration_ms: number }>('/api/agents/invoke', {
+      const res = await api<{ status: string; output: string; duration_ms: number; conversation_id?: string }>('/api/agents/invoke', {
         method: 'POST',
         body: JSON.stringify({
           agent: testAgent,
-          role: 'CLI Connectivity Check',
+          role: testConvId ? 'Direct Follow-up' : 'Direct Chat',
           prompt: testPrompt,
-          include_context: false,
+          include_context: !testConvId,
+          conversation_id: testConvId.trim() || null,
         }),
       });
-      setTestOut(`[${res.status} in ${res.duration_ms}ms]\n${res.output}`);
+      if (res.conversation_id) {
+        setTestConvId(res.conversation_id);
+      }
+      setTestOut(`[${res.status} in ${res.duration_ms}ms${res.conversation_id ? ` · conv ${res.conversation_id}` : ''}]\n${res.output}`);
       await load();
     } catch (err) {
       setTestOut(String(err));
@@ -133,7 +138,19 @@ export function AgentsView() {
       </div>
 
       <form onSubmit={runTest} className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4 space-y-2.5">
-        <h3 className="text-sm font-medium text-zinc-200">Invoke / Test CLI Agent</h3>
+        <div className="flex items-center justify-between">
+          <h3 className="text-sm font-medium text-zinc-200">Direct Chat with Model / Agent</h3>
+          {testConvId && (
+            <button
+              type="button"
+              onClick={() => setTestConvId('')}
+              className="text-[11px] font-mono text-emerald-400 hover:underline"
+              title="Click to clear conversation ID and start fresh"
+            >
+              Session: {testConvId.slice(0, 14)}… ×
+            </button>
+          )}
+        </div>
         <div className="flex flex-wrap gap-2">
           <select
             value={testAgent}
@@ -145,8 +162,15 @@ export function AgentsView() {
             <option value="agy">agy</option>
           </select>
           <input
+            value={testConvId}
+            onChange={(e) => setTestConvId(e.target.value)}
+            placeholder="Optional conversation ID"
+            className="w-44 rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs font-mono text-zinc-200 placeholder-zinc-600"
+          />
+          <input
             value={testPrompt}
             onChange={(e) => setTestPrompt(e.target.value)}
+            placeholder="Message this model directly..."
             className="flex-1 min-w-48 rounded border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100"
           />
           <button
@@ -154,7 +178,7 @@ export function AgentsView() {
             type="submit"
             className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
           >
-            {busy ? 'Invoking...' : 'Run'}
+            {busy ? 'Sending...' : 'Send'}
           </button>
         </div>
         {testOut && (
@@ -170,9 +194,24 @@ export function AgentsView() {
           <div className="space-y-2">
             {runs.map((r) => (
               <div key={r.id} className="rounded border border-zinc-800 bg-zinc-950/60 p-2.5 text-xs">
-                <div className="flex justify-between text-zinc-400">
+                <div className="flex justify-between items-center text-zinc-400">
                   <span><strong className="uppercase text-zinc-200">{r.agent}</strong> • {r.role}</span>
-                  <span className="font-mono">{r.tokens_in + r.tokens_out} tok • {r.duration_ms}ms</span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono">{r.tokens_in + r.tokens_out} tok • {r.duration_ms}ms</span>
+                    {r.conversation_id && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTestAgent(r.agent);
+                          setTestConvId(r.conversation_id);
+                          setTestPrompt('');
+                        }}
+                        className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/25"
+                      >
+                        Chat
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div className="mt-1 text-zinc-300 truncate">{r.prompt_summary}</div>
               </div>

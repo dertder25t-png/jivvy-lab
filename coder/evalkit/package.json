@@ -1,0 +1,19 @@
+{
+  "name": "streamcoder-evalkit",
+  "private": true,
+  "type": "module",
+  "description": "Runs eval tasks: strict type check (tsc) + hidden tests (vitest)",
+  "devDependencies": {
+    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/react": "^16.1.0",
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "jsdom": "^25.0.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "^5.7.0",
+    "typescript7": "npm:typescript@7.0.2",
+    "vitest": "^2.1.8"
+  }
+}

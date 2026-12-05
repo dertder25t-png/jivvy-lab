@@ -18,6 +18,8 @@ from .hardware import get_amd_egpu_status
 
 _ACTIVE_PROCS: dict[int, subprocess.Popen[str]] = {}
 _PROC_LOCK = threading.Lock()
+# Grace period between SIGTERM and SIGKILL when cancelling (tests shorten it).
+CANCEL_KILL_DELAY_S = float(os.environ.get("JIVVY_CANCEL_KILL_DELAY_S", "10"))
 
 
 def resolve_script_path(script_path: str) -> Path:
@@ -162,6 +164,21 @@ def _watch_process(exp_id: int, proc: subprocess.Popen[str], log_path: Path) -> 
     sync_shared_state()
 
 
+_NAVI22_DEVICE_IDS = frozenset(
+    {"73da", "73db", "73dc", "73dd", "73de", "73df", "73e0", "73e1", "73e3", "73ef"}
+)
+
+
+def _build_experiment_env(egpu: dict[str, Any], use_egpu: bool) -> dict[str, str]:
+    """Build subprocess environment, forcing Navi 22 (6700 XT) to gfx1030 (6800 XT) for ROCm."""
+    env = os.environ.copy()
+    if use_egpu and egpu.get("bound"):
+        device_id = str(egpu.get("device_id") or "").lower().removeprefix("0x")
+        if device_id in _NAVI22_DEVICE_IDS:
+            env.setdefault("HSA_OVERRIDE_GFX_VERSION", "10.3.0")
+    return env
+
+
 def start_experiment(exp_id: int) -> dict[str, Any]:
     with db_session() as conn:
         mode_row = conn.execute(
@@ -192,11 +209,15 @@ def start_experiment(exp_id: int) -> dict[str, Any]:
         python_bin = "python3"
 
     cmd: list[str] = [python_bin, str(script_file), *[str(a) for a in args]]
-    if exp["use_egpu"] and mode_cfg["allow_egpu"]:
+    use_egpu = bool(exp["use_egpu"] and mode_cfg["allow_egpu"])
+    egpu: dict[str, Any] = {}
+    if use_egpu:
         egpu = get_amd_egpu_status()
         egpu_run = resolve_cli("egpu-run")
         if egpu["bound"] and egpu_run:
             cmd = [egpu_run, *cmd]
+
+    proc_env = _build_experiment_env(egpu, use_egpu)
 
     nice_level = int(mode_cfg.get("nice_level", 0))
     if nice_level > 0:
@@ -209,6 +230,7 @@ def start_experiment(exp_id: int) -> dict[str, Any]:
     proc = subprocess.Popen(
         cmd,
         cwd=str(ROOT_DIR),
+        env=proc_env,
         stdout=log_file,
         stderr=subprocess.STDOUT,
         text=True,
@@ -259,6 +281,13 @@ def resume_experiment(exp_id: int) -> dict[str, Any]:
     return {"id": exp_id, "status": "running", "pid": pid}
 
 
+def _kill_group_if_alive(pgid: int) -> None:
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass  # the whole group already exited
+
+
 def cancel_experiment(exp_id: int) -> dict[str, Any]:
     with db_session() as conn:
         row = conn.execute("SELECT pid FROM experiments WHERE id = ?", (exp_id,)).fetchone()
@@ -270,7 +299,13 @@ def cancel_experiment(exp_id: int) -> dict[str, Any]:
     if pid:
         try:
             os.killpg(int(pid), signal.SIGTERM)
+            os.killpg(int(pid), signal.SIGCONT)  # a paused group must wake up to handle SIGTERM
         except ProcessLookupError:
             pass
+        else:
+            # Escalate in the background so the API call returns immediately.
+            timer = threading.Timer(CANCEL_KILL_DELAY_S, _kill_group_if_alive, args=(int(pid),))
+            timer.daemon = True
+            timer.start()
     sync_shared_state()
     return {"id": exp_id, "status": "cancelled"}

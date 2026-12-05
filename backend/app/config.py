@@ -13,6 +13,14 @@ LOGS_DIR = STATE_DIR / "logs"
 LOCKED_SPECS_DIR = STATE_DIR / "locked_specs"
 HIDDEN_EVALS_DIR = Path(os.environ.get("JIVVY_HIDDEN_EVALS_DIR", str(STATE_DIR / "hidden_evals")))
 SHARED_STATE_PATH = STATE_DIR / "state.json"
+CODER_DIR = Path(
+    os.environ.get("JIVVY_CODER_DIR")
+    or os.environ.get("JIVVY_STREAMCODER_DIR")
+    or str(ROOT_DIR / "coder")
+)
+STREAMCODER_DIR = CODER_DIR
+# Extra workspace directories passed to agent CLIs via --add-dir
+AGENT_ADD_DIRS: list[Path] = [CODER_DIR]
 
 for _d in (STATE_DIR, LOGS_DIR, LOCKED_SPECS_DIR, HIDDEN_EVALS_DIR):
     _d.mkdir(parents=True, exist_ok=True)

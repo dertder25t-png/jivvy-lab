@@ -1,7 +1,8 @@
-import { Activity, Cpu, Flame, HardDrive, RefreshCw, Unplug, Zap } from 'lucide-react';
-import { useState } from 'react';
+import { Activity, BarChart3, Cpu, Flame, HardDrive, RefreshCw, Table2, Unplug, Zap } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import { api } from '../api';
-import type { TelemetrySnapshot } from '../types';
+import type { Experiment, TelemetrySnapshot } from '../types';
+import { PerformanceChart } from './PerformanceChart';
 
 interface Props {
   telemetry: TelemetrySnapshot | null;
@@ -18,6 +19,14 @@ function parseMetrics(raw: string): Record<string, number> {
 
 export function DashboardView({ telemetry, wsConnected }: Props) {
   const [hwMsg, setHwMsg] = useState('');
+  const [viewMode, setViewMode] = useState<'chart' | 'table' | 'both'>('both');
+  const [allExperiments, setAllExperiments] = useState<Experiment[]>([]);
+
+  useEffect(() => {
+    api<Experiment[]>('/api/experiments')
+      .then(setAllExperiments)
+      .catch(() => {});
+  }, [telemetry?.recent_completed?.length]);
 
   if (!telemetry) {
     return <div className="text-sm text-zinc-400">Connecting to hardware telemetry...</div>;
@@ -94,10 +103,16 @@ export function DashboardView({ telemetry, wsConnected }: Props) {
             <Activity className="h-3.5 w-3.5 text-sky-400" />
           </div>
           <div className="mt-1.5 text-2xl font-semibold tabular-nums">
-            {latestMetrics.accuracy !== undefined ? `${(latestMetrics.accuracy * 100).toFixed(1)}%` : '—'}
+            {(latestMetrics.accuracy ?? latestMetrics.pass_rate) !== undefined
+              ? `${((latestMetrics.accuracy ?? latestMetrics.pass_rate) * 100).toFixed(1)}%`
+              : '—'}
           </div>
           <div className="mt-1 text-[11px] text-zinc-500 tabular-nums">
-            {latestMetrics.latency_ms !== undefined ? `${latestMetrics.latency_ms} ms/iter` : 'Awaiting benchmark'}
+            {latestMetrics.latency_ms !== undefined
+              ? `${latestMetrics.latency_ms} ms/iter`
+              : latestMetrics.avg_seconds !== undefined
+              ? `${latestMetrics.avg_seconds.toFixed(1)} s/task`
+              : 'Awaiting benchmark'}
           </div>
         </div>
 
@@ -188,41 +203,86 @@ export function DashboardView({ telemetry, wsConnected }: Props) {
         </div>
       </div>
 
-      {/* Performance Comparison Table */}
-      <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
-        <h3 className="text-sm font-medium text-zinc-200">Recent Completed Benchmarks</h3>
-        {telemetry.recent_completed.length === 0 ? (
-          <p className="mt-2 text-xs text-zinc-500">Queue and run an experiment to populate performance comparisons.</p>
-        ) : (
-          <div className="mt-3 overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-zinc-800 text-zinc-400">
-                <tr>
-                  <th className="pb-2 pr-3">ID</th>
-                  <th className="pb-2 pr-3">Experiment</th>
-                  <th className="pb-2 pr-3">Tokens/s</th>
-                  <th className="pb-2 pr-3">Accuracy</th>
-                  <th className="pb-2">Latency</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-zinc-800/60">
-                {telemetry.recent_completed.map((exp) => {
-                  const m = parseMetrics(exp.metrics_json);
-                  return (
-                    <tr key={exp.id} className="text-zinc-300">
-                      <td className="py-2 pr-3 font-mono text-zinc-500">#{exp.id}</td>
-                      <td className="py-2 pr-3 font-medium">{exp.title}</td>
-                      <td className="py-2 pr-3 font-mono text-emerald-400">{m.tokens_per_sec ?? '—'}</td>
-                      <td className="py-2 pr-3 font-mono">
-                        {m.accuracy !== undefined ? `${(m.accuracy * 100).toFixed(2)}%` : '—'}
-                      </td>
-                      <td className="py-2 font-mono">{m.latency_ms !== undefined ? `${m.latency_ms} ms` : '—'}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+      {/* Performance Comparison Chart / Table */}
+      <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-medium text-zinc-200">Past Tests & Benchmark History</h3>
+          <div className="flex rounded border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
+            <button
+              type="button"
+              onClick={() => setViewMode('chart')}
+              className={`flex items-center gap-1 rounded px-2 py-1 transition ${
+                viewMode === 'chart' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <BarChart3 className="h-3 w-3" /> Chart
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('table')}
+              className={`flex items-center gap-1 rounded px-2 py-1 transition ${
+                viewMode === 'table' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Table2 className="h-3 w-3" /> Table
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('both')}
+              className={`rounded px-2 py-1 transition ${
+                viewMode === 'both' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              Both
+            </button>
           </div>
+        </div>
+
+        {(viewMode === 'chart' || viewMode === 'both') && (
+          <PerformanceChart experiments={allExperiments} />
+        )}
+
+        {(viewMode === 'table' || viewMode === 'both') && (
+          telemetry.recent_completed.length === 0 ? (
+            <p className="mt-2 text-xs text-zinc-500">Queue and run an experiment to populate performance comparisons.</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-zinc-800 text-zinc-400">
+                  <tr>
+                    <th className="pb-2 pr-3">ID</th>
+                    <th className="pb-2 pr-3">Experiment</th>
+                    <th className="pb-2 pr-3">Tokens/s</th>
+                    <th className="pb-2 pr-3">Accuracy</th>
+                    <th className="pb-2">Latency</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-zinc-800/60">
+                  {telemetry.recent_completed.map((exp) => {
+                    const m = parseMetrics(exp.metrics_json);
+                    const acc = m.accuracy ?? m.pass_rate;
+                    const lat =
+                      m.latency_ms !== undefined
+                        ? `${m.latency_ms} ms`
+                        : m.avg_seconds !== undefined
+                        ? `${m.avg_seconds.toFixed(1)} s/task`
+                        : '—';
+                    return (
+                      <tr key={exp.id} className="text-zinc-300">
+                        <td className="py-2 pr-3 font-mono text-zinc-500">#{exp.id}</td>
+                        <td className="py-2 pr-3 font-medium">{exp.title}</td>
+                        <td className="py-2 pr-3 font-mono text-emerald-400">{m.tokens_per_sec ?? '—'}</td>
+                        <td className="py-2 pr-3 font-mono">
+                          {acc !== undefined ? `${(acc * 100).toFixed(1)}%` : '—'}
+                        </td>
+                        <td className="py-2 font-mono">{lat}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )
         )}
       </div>
     </div>

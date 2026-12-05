@@ -8,3 +8,10 @@ research_state/jivvy.db*
 research_state/logs/
 research_state/hidden_evals/
 .env
+coder/.venv/
+coder/.pytest_cache/
+coder/models/
+coder/llama.cpp/
+coder/evalkit/node_modules/
+coder/logs/
+coder/results/

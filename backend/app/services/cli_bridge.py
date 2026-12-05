@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import json
+import queue
 import shutil
 import subprocess
+import threading
 import time
+from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 from typing import Any
 
-from ..config import HIDDEN_EVALS_DIR, RESOURCE_MODES, ROOT_DIR, SHARED_STATE_PATH
+from ..config import AGENT_ADD_DIRS, HIDDEN_EVALS_DIR, RESOURCE_MODES, ROOT_DIR, SHARED_STATE_PATH
 from ..db import db_session, utc_now
 
 
@@ -125,13 +128,261 @@ def _extract_tokens_and_text(raw: str) -> tuple[str, int, int, str]:
                 or data.get("text")
                 or data.get("content")
             )
-            if isinstance(extracted, str):
+            if isinstance(extracted, str) and extracted.strip():
                 text = extracted
+            elif data.get("denied_actions"):
+                denied = ", ".join(
+                    str(a.get("display_name") or a.get("action") or "unknown")
+                    for a in data.get("denied_actions", [])
+                    if isinstance(a, dict)
+                )
+                text = (
+                    f"[Antigravity (agy) stopped because permission was denied for: {denied}. "
+                    "Ask a direct question using the shared context, or change agy permission_mode in Agents & CLI.]"
+                )
     except json.JSONDecodeError:
         pass
     if tokens_in == 0 and tokens_out == 0 and text:
         tokens_out = max(1, len(text) // 4)
     return text, tokens_in, tokens_out, conv_id
+
+
+AGENT_MODEL_PRESETS: dict[str, list[dict[str, str]]] = {
+    "agy": [
+        {"id": "", "label": "Default (CLI config)"},
+        {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro"},
+        {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash"},
+        {"id": "claude-sonnet-4", "label": "Claude Sonnet 4"},
+        {"id": "claude-opus-4", "label": "Claude Opus 4"},
+    ],
+    "claude": [
+        {"id": "", "label": "Default (CLI config)"},
+        {"id": "sonnet", "label": "Claude Sonnet (alias)"},
+        {"id": "opus", "label": "Claude Opus (alias)"},
+        {"id": "haiku", "label": "Claude Haiku (alias)"},
+        {"id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6"},
+        {"id": "claude-opus-4-6", "label": "Claude Opus 4.6"},
+    ],
+    "gemini": [
+        {"id": "", "label": "Default (CLI config)"},
+        {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro"},
+        {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash"},
+        {"id": "gemini-2.0-flash", "label": "Gemini 2.0 Flash"},
+    ],
+}
+
+
+def get_agent_model_options() -> dict[str, list[dict[str, str]]]:
+    """Return available model presets per agent, including any configured model_name."""
+    options = {k: [dict(item) for item in v] for k, v in AGENT_MODEL_PRESETS.items()}
+    with db_session() as conn:
+        rows = conn.execute("SELECT agent, model_name FROM agent_configs").fetchall()
+    for row in rows:
+        agent = row["agent"]
+        configured = (row["model_name"] or "").strip()
+        if agent in options and configured and not any(o["id"] == configured for o in options[agent]):
+            options[agent].insert(1, {"id": configured, "label": f"{configured} (configured)"})
+    return options
+
+
+def _build_cli_command(
+    agent: str,
+    cli_bin: str,
+    full_prompt: str,
+    eff_mode: str,
+    model: str,
+    stream: bool = False,
+    conversation_id: str | None = None,
+) -> tuple[list[str], str]:
+    """Build the CLI command list and possibly adjusted prompt."""
+    add_dir_args: list[str] = []
+    for d in AGENT_ADD_DIRS:
+        if d.exists() and d.resolve() != HIDDEN_EVALS_DIR.resolve():
+            add_dir_args.extend(["--add-dir", str(d)])
+
+    out_fmt = "stream-json" if stream else "json"
+    conv = (conversation_id or "").strip()
+    if agent == "gemini":
+        cmd = [cli_bin, "-p", full_prompt, "--output-format", out_fmt]
+        if conv:
+            cmd.extend(["--resume", conv])
+        if model:
+            cmd.extend(["--model", model])
+    elif agent == "claude":
+        cmd = [cli_bin, "-p", full_prompt, "--output-format", out_fmt, "--permission-mode", eff_mode]
+        if conv:
+            cmd.extend(["--resume", conv])
+        if stream:
+            cmd.append("--verbose")
+        if model:
+            cmd.extend(["--model", model])
+        cmd.extend(add_dir_args)
+    elif agent == "agy":
+        agy_mode = "accept-edits" if eff_mode == "acceptEdits" else eff_mode
+        if agy_mode == "plan":
+            full_prompt += (
+                "\n\nCONSTRAINT: You are in read-only plan mode where all tools (including ReadFile and Bash) are disabled. "
+                "Do NOT invoke any tools; answer directly using only the SHARED_STATE and RECENT_MEMORY context above."
+            )
+        cmd = [cli_bin, "-p", full_prompt, "--output-format", out_fmt, "--mode", agy_mode]
+        if conv:
+            cmd.extend(["--conversation", conv])
+        if model:
+            cmd.extend(["--model", model])
+        cmd.extend(add_dir_args)
+    else:
+        raise ValueError(f"Unsupported agent: {agent}")
+    return cmd, full_prompt
+
+
+def _summarize_tool_input(inp: Any) -> str:
+    if isinstance(inp, str):
+        return inp[:160]
+    if isinstance(inp, dict):
+        for key in ("Path", "path", "file_path", "CommandLine", "command", "query", "pattern", "url"):
+            if key in inp and inp[key]:
+                return str(inp[key])[:160]
+        try:
+            return json.dumps(inp)[:160]
+        except Exception:
+            return ""
+    return ""
+
+
+def parse_stream_event(line: str) -> list[dict[str, Any]]:
+    """Parse one NDJSON or plain-text stdout line into normalized activity events."""
+    raw = line.strip()
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return [{"type": "log", "text": raw[:300]}]
+
+    if not isinstance(data, dict):
+        return []
+
+    events: list[dict[str, Any]] = []
+    etype = str(data.get("type") or "")
+    conv_id = str(data.get("session_id") or data.get("conversation_id") or "")
+
+    # Anthropic / Claude stream-json assistant message with content blocks
+    if etype == "assistant" and isinstance(data.get("message"), dict):
+        for block in data["message"].get("content", []) or []:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "tool_use":
+                events.append({
+                    "type": "tool_use",
+                    "name": str(block.get("name") or "tool"),
+                    "detail": _summarize_tool_input(block.get("input")),
+                })
+            elif btype == "thinking" and block.get("thinking"):
+                events.append({"type": "thinking", "text": str(block["thinking"])[:240]})
+            elif btype == "text" and block.get("text"):
+                events.append({"type": "text_delta", "text": str(block["text"])})
+        return events
+
+    if etype == "content_block_delta" and isinstance(data.get("delta"), dict):
+        delta = data["delta"]
+        if delta.get("type") == "text_delta" and delta.get("text"):
+            events.append({"type": "text_delta", "text": str(delta["text"])})
+        elif delta.get("type") == "thinking_delta" and delta.get("thinking"):
+            events.append({"type": "thinking", "text": str(delta["thinking"])[:240]})
+        return events
+
+    if etype == "tool_use":
+        events.append({
+            "type": "tool_use",
+            "name": str(data.get("name") or data.get("tool_name") or data.get("tool") or "tool"),
+            "detail": _summarize_tool_input(data.get("input") or data.get("parameters") or data.get("args")),
+        })
+        return events
+
+    if etype == "tool_result":
+        out = data.get("output") or data.get("content") or ""
+        if isinstance(out, list):
+            out = " ".join(str(x.get("text", "")) for x in out if isinstance(x, dict))
+        events.append({
+            "type": "tool_result",
+            "name": str(data.get("name") or data.get("tool_name") or "tool"),
+            "detail": str(out)[:180],
+        })
+        return events
+
+    if etype == "message" and data.get("role") == "assistant" and data.get("content"):
+        events.append({"type": "text_delta", "text": str(data["content"])})
+        return events
+
+    if etype in ("result", "done") or any(k in data for k in ("result", "response")):
+        usage = data.get("usage") or data.get("stats") or {}
+        tokens_in = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0) if isinstance(usage, dict) else 0
+        tokens_out = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0) if isinstance(usage, dict) else 0
+        extracted = data.get("result") or data.get("response") or data.get("text") or ""
+        events.append({
+            "type": "result",
+            "text": str(extracted) if isinstance(extracted, str) else "",
+            "tokens_in": tokens_in,
+            "tokens_out": tokens_out,
+            "conversation_id": conv_id,
+        })
+        return events
+
+    if etype == "error" or data.get("is_error"):
+        err_msg = data.get("error") or data.get("message") or raw
+        events.append({"type": "error", "text": str(err_msg)[:300]})
+        return events
+
+    if etype == "system" and data.get("subtype"):
+        evt: dict[str, Any] = {"type": "log", "text": f"{data.get('subtype')}: {data.get('model') or ''}".strip(": ")}
+        if conv_id:
+            evt["conversation_id"] = conv_id
+        events.append(evt)
+        return events
+
+    if isinstance(data.get("text"), str) and data["text"]:
+        events.append({"type": "text_delta", "text": data["text"]})
+    return events
+
+
+def _record_agent_run(
+    agent: str,
+    role: str,
+    prompt: str,
+    status: str,
+    tokens_in: int,
+    tokens_out: int,
+    duration_ms: int,
+    output_text: str,
+    conv_id: str,
+) -> int:
+    total_tokens = tokens_in + tokens_out
+    with db_session() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO agent_runs
+            (agent, role, prompt_summary, status, tokens_in, tokens_out, duration_ms, output_summary, conversation_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                agent,
+                role,
+                prompt[:240],
+                status,
+                tokens_in,
+                tokens_out,
+                duration_ms,
+                output_text[:1000],
+                conv_id,
+                utc_now(),
+            ),
+        )
+        conn.execute(
+            "UPDATE agent_configs SET tokens_used_today = tokens_used_today + ? WHERE agent = ?",
+            (total_tokens, agent),
+        )
+        return int(cur.lastrowid or 0)
 
 
 def invoke_cli_agent(
@@ -141,6 +392,8 @@ def invoke_cli_agent(
     include_context: bool = True,
     permission_mode: str | None = None,
     timeout_s: int = 180,
+    model_override: str | None = None,
+    conversation_id: str | None = None,
 ) -> dict[str, Any]:
     """Invoke gemini, claude, or agy CLI non-interactively with budget & integrity guards."""
     _sanitize_prompt(prompt)
@@ -150,29 +403,16 @@ def invoke_cli_agent(
         raise RuntimeError(f"CLI binary for '{agent}' not found.")
 
     full_prompt = prompt
-    if include_context:
+    if include_context and not conversation_id:
         ctx = build_compact_context()
         if ctx:
             full_prompt = f"{ctx}\n\nTASK ({role}):\n{prompt}"
 
     eff_mode = permission_mode or cfg.get("permission_mode") or "plan"
-    model = cfg.get("model_name") or ""
-
-    if agent == "gemini":
-        cmd = [cli_bin, "-p", full_prompt, "--output-format", "json"]
-        if model:
-            cmd.extend(["--model", model])
-    elif agent == "claude":
-        cmd = [cli_bin, "-p", full_prompt, "--output-format", "json", "--permission-mode", eff_mode]
-        if model:
-            cmd.extend(["--model", model])
-    elif agent == "agy":
-        agy_mode = "accept-edits" if eff_mode == "acceptEdits" else eff_mode
-        cmd = [cli_bin, "-p", full_prompt, "--output-format", "json", "--mode", agy_mode]
-        if model:
-            cmd.extend(["--model", model])
-    else:
-        raise ValueError(f"Unsupported agent: {agent}")
+    model = (model_override if model_override is not None else cfg.get("model_name")) or ""
+    cmd, full_prompt = _build_cli_command(
+        agent, cli_bin, full_prompt, eff_mode, model, stream=False, conversation_id=conversation_id
+    )
 
     t0 = time.monotonic()
     status = "success"
@@ -207,42 +447,190 @@ def invoke_cli_agent(
         output_text = str(exc)
 
     duration_ms = int((time.monotonic() - t0) * 1000)
-    total_tokens = tokens_in + tokens_out
-
-    with db_session() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO agent_runs
-            (agent, role, prompt_summary, status, tokens_in, tokens_out, duration_ms, output_summary, conversation_id, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                agent,
-                role,
-                prompt[:240],
-                status,
-                tokens_in,
-                tokens_out,
-                duration_ms,
-                output_text[:1000],
-                conv_id,
-                utc_now(),
-            ),
-        )
-        conn.execute(
-            "UPDATE agent_configs SET tokens_used_today = tokens_used_today + ? WHERE agent = ?",
-            (total_tokens, agent),
-        )
-        run_id = cur.lastrowid
+    run_id = _record_agent_run(agent, role, prompt, status, tokens_in, tokens_out, duration_ms, output_text, conv_id)
 
     return {
         "run_id": run_id,
         "agent": agent,
         "role": role,
+        "model": model or "default",
         "status": status,
         "output": output_text,
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
         "duration_ms": duration_ms,
         "conversation_id": conv_id,
+    }
+
+
+def invoke_cli_agent_stream(
+    agent: str,
+    role: str,
+    prompt: str,
+    include_context: bool = True,
+    permission_mode: str | None = None,
+    timeout_s: int = 300,
+    model_override: str | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    conversation_id: str | None = None,
+    heartbeat_interval_s: float = 15.0,
+    stall_threshold_s: float = 45.0,
+) -> dict[str, Any]:
+    """Stream live events from gemini, claude, or agy CLI via Popen with periodic heartbeats."""
+    _sanitize_prompt(prompt)
+    cfg = _check_and_reset_budget(agent)
+    cli_bin = resolve_cli(agent) or cfg.get("cli_path")
+    if not cli_bin or not Path(cli_bin).exists():
+        raise RuntimeError(f"CLI binary for '{agent}' not found.")
+
+    full_prompt = prompt
+    if include_context and not conversation_id:
+        ctx = build_compact_context()
+        if ctx:
+            full_prompt = f"{ctx}\n\nTASK ({role}):\n{prompt}"
+
+    eff_mode = permission_mode or cfg.get("permission_mode") or "plan"
+    model = (model_override if model_override is not None else cfg.get("model_name")) or ""
+    cmd, full_prompt = _build_cli_command(
+        agent, cli_bin, full_prompt, eff_mode, model, stream=True, conversation_id=conversation_id
+    )
+
+    t0 = time.monotonic()
+    last_activity_at = t0
+    last_heartbeat_at = t0
+    status = "success"
+    text_chunks: list[str] = []
+    final_result = ""
+    raw_logs: list[str] = []
+    tokens_in = max(1, len(full_prompt) // 4)
+    tokens_out = 0
+    conv_id = conversation_id or ""
+    trace_events: list[dict[str, Any]] = []
+
+    def emit(evt: dict[str, Any]) -> None:
+        if evt.get("type") in ("tool_use", "tool_result", "thinking", "log", "error", "heartbeat"):
+            trace_events.append(evt)
+        if on_event:
+            on_event(evt)
+
+    proc: subprocess.Popen[str] | None = None
+    line_queue: queue.Queue[str | None] = queue.Queue()
+
+    def _reader(pipe: Any) -> None:
+        try:
+            for ln in pipe:
+                line_queue.put(ln)
+        finally:
+            line_queue.put(None)
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(ROOT_DIR),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        reader_thread = threading.Thread(target=_reader, args=(proc.stdout,), daemon=True)
+        reader_thread.start()
+
+        poll_s = min(0.5, max(0.05, heartbeat_interval_s / 2)) if heartbeat_interval_s > 0 else 0.5
+        eof = False
+        while not eof:
+            if cancel_event and cancel_event.is_set():
+                proc.terminate()
+                status = "cancelled"
+                break
+            now = time.monotonic()
+            if now - t0 > timeout_s:
+                proc.terminate()
+                status = "timeout"
+                break
+            try:
+                line = line_queue.get(timeout=poll_s)
+            except queue.Empty:
+                now = time.monotonic()
+                idle_s = now - last_activity_at
+                if heartbeat_interval_s > 0 and (now - last_heartbeat_at) >= heartbeat_interval_s:
+                    last_heartbeat_at = now
+                    stalled = idle_s >= stall_threshold_s
+                    msg = (
+                        f"Warning: no output for {int(idle_s)}s — {agent.upper()} may be stalled"
+                        if stalled
+                        else f"Working ({int(now - t0)}s elapsed, {int(idle_s)}s since last output)"
+                    )
+                    emit({
+                        "type": "heartbeat",
+                        "agent": agent,
+                        "elapsed_s": round(now - t0, 1),
+                        "idle_s": round(idle_s, 1),
+                        "stalled": stalled,
+                        "text": msg,
+                    })
+                continue
+
+            if line is None:
+                eof = True
+                break
+
+            last_activity_at = time.monotonic()
+            last_heartbeat_at = last_activity_at
+            for evt in parse_stream_event(line):
+                if evt.get("conversation_id") and not conv_id:
+                    conv_id = str(evt["conversation_id"])
+                etype = evt.get("type")
+                if etype == "text_delta":
+                    text_chunks.append(evt["text"])
+                elif etype == "result":
+                    if evt.get("text"):
+                        final_result = evt["text"]
+                    if evt.get("tokens_in"):
+                        tokens_in = int(evt["tokens_in"])
+                    if evt.get("tokens_out"):
+                        tokens_out = int(evt["tokens_out"])
+                    if evt.get("conversation_id"):
+                        conv_id = str(evt["conversation_id"])
+                elif etype == "log":
+                    raw_logs.append(evt["text"])
+                emit(evt)
+        ret = proc.wait(timeout=5)
+        if status == "success" and ret != 0:
+            status = "error"
+    except subprocess.TimeoutExpired:
+        if proc:
+            proc.kill()
+        status = "timeout"
+    except Exception as exc:
+        status = "error"
+        raw_logs.append(str(exc))
+
+    output_text = (final_result or "".join(text_chunks) or "\n".join(raw_logs)).strip()
+    if status == "cancelled":
+        output_text = output_text or f"[{agent.upper()} run cancelled by user]"
+    elif status == "timeout":
+        output_text = output_text or f"{agent} CLI timed out after {timeout_s}s"
+    elif status == "error" and not output_text:
+        output_text = f"{agent} CLI failed"
+
+    if tokens_out == 0 and output_text:
+        tokens_out = max(1, len(output_text) // 4)
+
+    duration_ms = int((time.monotonic() - t0) * 1000)
+    run_id = _record_agent_run(agent, role, prompt, status, tokens_in, tokens_out, duration_ms, output_text, conv_id)
+
+    return {
+        "run_id": run_id,
+        "agent": agent,
+        "role": role,
+        "model": model or "default",
+        "status": status,
+        "output": output_text,
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
+        "duration_ms": duration_ms,
+        "conversation_id": conv_id,
+        "trace": trace_events[:60],
     }

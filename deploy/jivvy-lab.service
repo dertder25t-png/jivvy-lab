@@ -4,8 +4,8 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/caleb/Documents/Jivvy ai reaserch
-ExecStart=/home/caleb/Documents/Jivvy ai reaserch/.venv/bin/uvicorn backend.app.main:app --host 127.0.0.1 --port 8420
+WorkingDirectory=/home/caleb/Documents/jivvy
+ExecStart="/home/caleb/Documents/jivvy/.venv/bin/uvicorn" backend.app.main:app --host 127.0.0.1 --port 8420 --reload --reload-dir backend
 Restart=on-failure
 RestartSec=3
 

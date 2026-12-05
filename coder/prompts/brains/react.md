@@ -1,0 +1,21 @@
+# React and TypeScript playbook
+
+- Match requested component names, hook names, props, visible text and callback behavior exactly.
+- Use function components with typed props. Type state, refs and event handlers precisely; keep everything clean under `strict`.
+- Call hooks unconditionally, at the top level, in the same order on every render.
+- Keep rendering pure: no side effects, subscriptions or state updates during render.
+- Store minimal state. Derive everything else during render rather than syncing it with effects.
+- Never mutate state or props. Create new arrays and objects.
+- Use functional updates when the next value depends on the previous one, especially in timers and async callbacks.
+- Put user-triggered logic in event handlers. Reserve effects for synchronizing with external systems.
+- List every reactive value in effect and memo dependencies. Avoid stale closures; use a ref for a latest value that must not retrigger work.
+- Clean up timers, listeners, subscriptions and pending requests. Effects must survive being run, cleaned up and run again.
+- In async effects, ignore or abort outdated results and handle loading, error and empty states.
+- Use stable, unique keys from the data, not array positions when items can move or disappear.
+- Decide whether each input is controlled or uncontrolled and stay consistent. Handle changed props deliberately.
+- Memoize only when identity or cost actually matters.
+- Use semantic elements: real buttons with an explicit `type`, labels tied to inputs, forms with submit handling that prevents default navigation.
+- Use `useId` for generated ids. Add ARIA only where native semantics fall short, keep it in sync with state, and announce important status or error messages.
+- Keep interactions keyboard accessible and manage focus when content opens or closes.
+- Guard conditional rendering against stray `0` or empty values.
+- Keep components small and concise, with few comments.

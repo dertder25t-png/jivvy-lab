@@ -1,23 +1,93 @@
 {
-  "updated_at": "2026-12-04T20:14:35.434547+00:00",
+  "updated_at": "2026-12-05T01:17:03.956800+00:00",
   "resource_mode": "research",
   "experiment_counts": {
-    "completed": 1
+    "completed": 32
   },
   "recent_experiments": [
     {
-      "id": 1,
-      "title": "Test Baseline Run",
+      "id": 34,
+      "title": "[StreamCoder #32] night4 champion: gemma4 think768 + run-and-inspect probe (--arch think-inspect)",
       "status": "completed",
-      "spec_hash": "c43cb4c016d834699cb726941fd534ef0368379beb4f87d7b27aa38afbeb3d1b",
-      "metrics_json": "{\"tokens_per_sec\": 90677605.16, \"latency_ms\": 0.0004, \"accuracy\": 0.7114, \"vram_mb\": 0.0, \"elapsed_s\": 0.0018, \"checksum\": 24.33886}"
+      "spec_hash": "41d60261709f8953e852d83a7205eadbf40d78b53597a425d706bd8f493ae3fc",
+      "metrics_json": "{\"pass_rate\": 0.7, \"easy\": 0.867, \"hard\": 0.45, \"typescript\": 0.714, \"react\": 0.8, \"node\": 0.567, \"avg_seconds\": 68.55, \"tokens_per_sec\": 56.9, \"peak_vram_mb\": 8052, \"fail_categories\": {\"test-fail\": 15, \"type-error\": 13, \"missing-export\": 1, \"timeout\": 1}, \"speed\": {\"mean_s\": 68.55, \"p50_s\": 60.19, \"p95_s\": 119.63, \"ttft_ms_mean\": 794.5, \"ttft_ms_p50\": 721.8, \"decode_tok_s\": 65.6, \"accept\": 0.763, \"median_out_tokens\": 1346.5, \"peak_vram_mb\": 8052, \"peak_host_mb\": 3252, \"peak_host_anon_mb\": 2085, \"first_answer_pass\": 56, \"tasks\": 100, \"first_answer_s\": 23.47, \"repaired\": 30, \"capped\": 6, \"grade_extra_s\": 0}, \"arch\": {\"llm_s\": 66.73, \"wall_s\": 68.55, \"probe_s\": 1.46, \"think_tokens_mean\": 672, \"draft_code_tokens_mean\": 698, \"verdicts\": {\"lgtm\": 44, \"repaired\": 47, \"rejected\": 7, \"unclear\": 1, \"type-only\": 1}, \"base_pass\": 68, \"rescued\": 2, \"broken\": 0}}"
+    },
+    {
+      "id": 33,
+      "title": "[StreamCoder #31] P2: auto router + warm domain brains (-np 1, tmpfs slot restore, cram 0, ctxcp 4) vs gemma4 baseline",
+      "status": "completed",
+      "spec_hash": "6a70f7b3b5c5369b6ee06a8d792f8ff394fb9407e7438ffed1714699d9759725",
+      "metrics_json": "{\"pass_rate\": 0.62, \"easy\": 0.783, \"hard\": 0.375, \"typescript\": 0.657, \"react\": 0.714, \"node\": 0.467, \"avg_seconds\": 16.11, \"tokens_per_sec\": 56.5, \"peak_vram_mb\": 7908, \"fail_categories\": {\"test-fail\": 20, \"type-error\": 18}, \"speed\": {\"mean_s\": 16.11, \"p50_s\": 12.53, \"p95_s\": 33.79, \"ttft_ms_mean\": 1721.1, \"ttft_ms_p50\": 1658.6, \"decode_tok_s\": 66.8, \"accept\": 0.795, \"median_out_tokens\": 562.0, \"peak_vram_mb\": 7908, \"peak_host_mb\": 4095, \"peak_host_anon_mb\": 1384, \"first_answer_pass\": 47, \"tasks\": 100, \"first_answer_s\": 11.61, \"repaired\": 34, \"capped\": 3, \"grade_extra_s\": 0.18}, \"brains\": {\"warm\": {\"ts\": {\"tokens\": 470, \"bytes\": 314460744, \"warm_ms\": 954.5, \"save_ms\": 202.1}, \"react\": {\"tokens\": 446, \"bytes\": 298337928, \"warm_ms\": 834.1, \"save_ms\": 195.3}, \"node\": {\"tokens\": 445, \"bytes\": 297666144, \"warm_ms\": 806.5, \"save_ms\": 195.2}, \"general\": {\"tokens\": 428, \"bytes\": 286245816, \"warm_ms\": 813.7, \"save_ms\": 189.1}}, \"restore_ms_mean\": 329.3, \"routes\": {\"ts\": 39, \"react\": 34, \"node\": 27}}}"
+    },
+    {
+      "id": 32,
+      "title": "[StreamCoder #30] baseline",
+      "status": "completed",
+      "spec_hash": "04504cdb96b76c88281166a5eb386e4a640ea7e621271e2a554a7fcba0d7fb7f",
+      "metrics_json": "{\"pass_rate\": 0.63, \"easy\": 0.8, \"hard\": 0.375, \"typescript\": 0.686, \"react\": 0.714, \"node\": 0.467, \"avg_seconds\": 14.33, \"tokens_per_sec\": 60.4, \"peak_vram_mb\": 7908, \"fail_categories\": {\"test-fail\": 17, \"type-error\": 19, \"timeout\": 1}, \"speed\": {\"mean_s\": 14.33, \"p50_s\": 10.59, \"p95_s\": 35.12, \"ttft_ms_mean\": 763.3, \"ttft_ms_p50\": 699.6, \"decode_tok_s\": 69.2, \"accept\": 0.797, \"median_out_tokens\": 587.5, \"peak_vram_mb\": 7908, \"peak_host_mb\": 2718, \"peak_host_anon_mb\": 1885, \"first_answer_pass\": 53, \"tasks\": 100, \"first_answer_s\": 10.54, \"repaired\": 31, \"capped\": 2, \"grade_extra_s\": 1.38}}"
+    },
+    {
+      "id": 31,
+      "title": "[StreamCoder #29] R24: --tdd-ljf np4 (suites pinned slots 0,1; candidates via slots 2,3) vs R23",
+      "status": "completed",
+      "spec_hash": "c38f9b5d8c1c404a3676dfe62d0797224b66709e75b182c911fc46dcf992feb8",
+      "metrics_json": "{\"pass_rate\": 0.28, \"easy\": 0.4, \"hard\": 0.1, \"typescript\": 0.371, \"react\": 0.2, \"node\": 0.267, \"avg_seconds\": 24.92, \"tokens_per_sec\": 60.2, \"peak_vram_mb\": 6306, \"fail_categories\": {\"test-fail\": 49, \"type-error\": 21, \"missing-export\": 2}, \"tdd\": {\"tasks\": 100, \"oracle_rate\": 0.35, \"picker_accuracy\": 0.8, \"top_tie_rate\": 0.71, \"zero_share\": 0.453, \"all_share\": 0.241, \"misses\": {\"self-test\": 3, \"tie-break\": 4}, \"repair_called\": 9, \"repair_kept\": 1, \"by_topic\": {\"typescript\": {\"tasks\": 35, \"oracle_rate\": 0.429, \"picker_accuracy\": 0.867, \"top_tie_rate\": 0.629, \"zero_share\": 0.319, \"all_share\": 0.262, \"misses\": {\"self-test\": 1, \"tie-break\": 1}, \"repair_called\": 3, \"repair_kept\": 1}, \"react\": {\"tasks\": 35, \"oracle_rate\": 0.257, \"picker_accuracy\": 0.778, \"top_tie_rate\": 0.714, \"zero_share\": 0.545, \"all_share\": 0.243, \"misses\": {\"self-test\": 1, \"tie-break\": 1}, \"repair_called\": 2, \"repair_kept\": 0}, \"node\": {\"tasks\": 30, \"oracle_rate\": 0.367, \"picker_accuracy\": 0.727, \"top_tie_rate\": 0.8, \"zero_share\": 0.516, \"all_share\": 0.215, \"misses\": {\"self-test\": 1, \"tie-break\": 2}, \"repair_called\": 4, \"repair_kept\": 0}}}}"
+    },
+    {
+      "id": 30,
+      "title": "[StreamCoder #28] R23: self-test batch watchdog + skip-after-2-timeouts (vs R22)",
+      "status": "completed",
+      "spec_hash": "93a72f81c137d333edf9ffacbcdd56bcfbec8318978b1593cf1f22c04b362a50",
+      "metrics_json": "{\"pass_rate\": 0.28, \"easy\": 0.4, \"hard\": 0.1, \"typescript\": 0.371, \"react\": 0.2, \"node\": 0.267, \"avg_seconds\": 28.69, \"tokens_per_sec\": 51.7, \"peak_vram_mb\": 6305, \"fail_categories\": {\"test-fail\": 43, \"type-error\": 27, \"missing-export\": 2}, \"tdd\": {\"tasks\": 100, \"oracle_rate\": 0.35, \"picker_accuracy\": 0.8, \"top_tie_rate\": 0.71, \"zero_share\": 0.45, \"all_share\": 0.25, \"misses\": {\"self-test\": 2, \"tie-break\": 5}, \"repair_called\": 5, \"repair_kept\": 0, \"by_topic\": {\"typescript\": {\"tasks\": 35, \"oracle_rate\": 0.429, \"picker_accuracy\": 0.867, \"top_tie_rate\": 0.686, \"zero_share\": 0.289, \"all_share\": 0.292, \"misses\": {\"self-test\": 1, \"tie-break\": 1}, \"repair_called\": 2, \"repair_kept\": 0}, \"react\": {\"tasks\": 35, \"oracle_rate\": 0.257, \"picker_accuracy\": 0.778, \"top_tie_rate\": 0.8, \"zero_share\": 0.538, \"all_share\": 0.257, \"misses\": {\"self-test\": 0, \"tie-break\": 2}, \"repair_called\": 0, \"repair_kept\": 0}, \"node\": {\"tasks\": 30, \"oracle_rate\": 0.367, \"picker_accuracy\": 0.727, \"top_tie_rate\": 0.633, \"zero_share\": 0.538, \"all_share\": 0.195, \"misses\": {\"self-test\": 1, \"tie-break\": 2}, \"repair_called\": 3, \"repair_kept\": 0}}}}"
     }
   ],
   "active_memory": [
     {
-      "id": 1,
+      "id": 16,
+      "category": "next_step",
+      "title": "Address Node.js Runtime Failure-Mode Gap & EvalPlus HumanEval+ Gate",
+      "status": "active"
+    },
+    {
+      "id": 15,
       "category": "hypothesis",
-      "title": "Test Hypothesis",
+      "title": "Thinking Draft Alone or Conditional Thinking on tsc Failure (Gemma 4)",
+      "status": "active"
+    },
+    {
+      "id": 9,
+      "category": "discovery",
+      "title": "Mixed Qwen + Granite Candidate Pool Diversity (+5 Granite-Only Wins)",
+      "status": "active"
+    },
+    {
+      "id": 8,
+      "category": "discovery",
+      "title": "React Self-Test Failure Taxonomy (20 Zero-Pass Records)",
+      "status": "active"
+    },
+    {
+      "id": 7,
+      "category": "discovery",
+      "title": "Timing Audit: Plain vs --tdd sec/task Measurement Discrepancy",
+      "status": "active"
+    },
+    {
+      "id": 6,
+      "category": "discovery",
+      "title": "Harness Speedup: Native TS 7.0.2 tsc + Vitest 8s/3s Caps (-5.0s/task)",
+      "status": "active"
+    },
+    {
+      "id": 5,
+      "category": "discovery",
+      "title": "Blind TDD Best-of-4 + Repair Boosts 7B from 20% to 33%",
+      "status": "active"
+    },
+    {
+      "id": 4,
+      "category": "discovery",
+      "title": "Night 4 Champion: Gemma 4 Thinking (768) + Run-and-Inspect Probe reaches 70%",
       "status": "active"
     }
   ]

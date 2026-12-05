@@ -2,6 +2,7 @@ import {
   Activity,
   BookOpen,
   Bot,
+  Brain,
   FlaskConical,
   GitBranch,
   MessageSquare,
@@ -9,6 +10,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api, telemetryWsUrl } from './api';
+import { AgentBrainView } from './components/AgentBrainView';
 import { AgentsView } from './components/AgentsView';
 import { ChatView } from './components/ChatView';
 import { DashboardView } from './components/DashboardView';
@@ -18,11 +20,12 @@ import { MemoryView } from './components/MemoryView';
 import { SystemView } from './components/SystemView';
 import type { TelemetrySnapshot } from './types';
 
-type Tab = 'dashboard' | 'experiments' | 'memory' | 'chat' | 'agents' | 'history' | 'system';
+type Tab = 'dashboard' | 'experiments' | 'brain' | 'memory' | 'chat' | 'agents' | 'history' | 'system';
 
 const TABS: Array<{ id: Tab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'dashboard', label: 'Dashboard', icon: Activity },
   { id: 'experiments', label: 'Experiments', icon: FlaskConical },
+  { id: 'brain', label: 'Agent Brain', icon: Brain },
   { id: 'memory', label: 'Memory', icon: BookOpen },
   { id: 'chat', label: 'Research Chat', icon: MessageSquare },
   { id: 'agents', label: 'Agents & CLI', icon: Bot },
@@ -100,11 +103,12 @@ export default function App() {
         </nav>
       </header>
 
-      <main className="mx-auto max-w-6xl p-4">
+      <main className={tab === 'chat' ? 'mx-auto max-w-[1600px] p-2 sm:p-3' : 'mx-auto max-w-6xl p-4'}>
         {tab === 'dashboard' && <DashboardView telemetry={telemetry} wsConnected={wsConnected} />}
         {tab === 'experiments' && <ExperimentsView />}
+        {tab === 'brain' && <AgentBrainView />}
         {tab === 'memory' && <MemoryView />}
-        {tab === 'chat' && <ChatView />}
+        {tab === 'chat' && <ChatView telemetry={telemetry} wsConnected={wsConnected} />}
         {tab === 'agents' && <AgentsView />}
         {tab === 'history' && <HistoryView />}
         {tab === 'system' && <SystemView />}

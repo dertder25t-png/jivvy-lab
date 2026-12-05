@@ -1,0 +1,11 @@
+# Memory fence for everything StreamCoder runs (model servers, eval, vitest/tsc, tools).
+# Installed to ~/.config/systemd/user/ by setup/caps.sh. Each job also gets its own smaller cap.
+# Kill switch for all of it:  systemctl --user stop streamcoder.slice
+[Unit]
+Description=StreamCoder memory fence
+
+[Slice]
+MemoryHigh=14G
+MemoryMax=16G
+MemorySwapMax=0
+TasksMax=2048

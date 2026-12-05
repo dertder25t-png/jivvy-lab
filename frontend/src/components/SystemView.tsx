@@ -1,7 +1,16 @@
-import { Download, ShieldAlert, Sliders, Upload } from 'lucide-react';
+import { Copy, Download, ExternalLink, FileSpreadsheet, FileText, Globe, Package, Play, ShieldAlert, Sliders, Square, Upload } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { api } from '../api';
+import { api, downloadFile } from '../api';
 import type { WatchdogEvent } from '../types';
+
+interface CloudflareState {
+  config: { hostname: string };
+  cloudflared_installed: boolean;
+  tunnel_command: string;
+  install_command: string;
+  quick_tunnel_running: boolean;
+  quick_tunnel_url: string;
+}
 
 export function SystemView() {
   const [mode, setMode] = useState('research');
@@ -10,13 +19,17 @@ export function SystemView() {
   const [cfHostname, setCfHostname] = useState('');
   const [cfInstalled, setCfInstalled] = useState(false);
   const [cfCmd, setCfCmd] = useState('');
+  const [cfInstallCmd, setCfInstallCmd] = useState('');
+  const [tunnelRunning, setTunnelRunning] = useState(false);
+  const [tunnelUrl, setTunnelUrl] = useState('');
+  const [tunnelBusy, setTunnelBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
 
   async function load() {
     const [rm, wd, cf] = await Promise.all([
       api<{ mode: string; modes: Record<string, { label: string; description: string }> }>('/api/resource-mode'),
       api<WatchdogEvent[]>('/api/watchdog'),
-      api<{ config: { hostname: string }; cloudflared_installed: boolean; tunnel_command: string }>('/api/portability/cloudflare'),
+      api<CloudflareState>('/api/portability/cloudflare'),
     ]);
     setMode(rm.mode);
     setModes(rm.modes);
@@ -24,6 +37,9 @@ export function SystemView() {
     setCfHostname(cf.config.hostname || '');
     setCfInstalled(cf.cloudflared_installed);
     setCfCmd(cf.tunnel_command);
+    setCfInstallCmd(cf.install_command || '');
+    setTunnelRunning(Boolean(cf.quick_tunnel_running));
+    setTunnelUrl(cf.quick_tunnel_url || '');
   }
 
   useEffect(() => {
@@ -73,6 +89,29 @@ export function SystemView() {
       body: JSON.stringify({ hostname: cfHostname, access_aud: '', enabled: Boolean(cfHostname) }),
     });
     setStatusMsg('Saved Cloudflare Tunnel hostname');
+  }
+
+  async function toggleQuickTunnel() {
+    setTunnelBusy(true);
+    setStatusMsg('');
+    try {
+      const endpoint = tunnelRunning
+        ? '/api/portability/cloudflare/quick-tunnel/stop'
+        : '/api/portability/cloudflare/quick-tunnel/start';
+      const res = await api<{ running: boolean; url: string }>(endpoint, { method: 'POST' });
+      setTunnelRunning(res.running);
+      setTunnelUrl(res.url || '');
+      setStatusMsg(res.running ? `Quick Tunnel active: ${res.url || 'starting...'}` : 'Quick Tunnel stopped');
+    } catch (err) {
+      setStatusMsg(String(err));
+    } finally {
+      setTunnelBusy(false);
+    }
+  }
+
+  function copyText(text: string, label: string) {
+    navigator.clipboard?.writeText(text);
+    setStatusMsg(`Copied ${label}`);
   }
 
   return (
@@ -139,32 +178,147 @@ export function SystemView() {
 
       {/* Mobile PWA + Cloudflare Tunnel & Portability */}
       <div className="grid gap-3 md:grid-cols-2">
-        <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4 space-y-2.5">
-          <h3 className="text-sm font-medium text-zinc-200">Mobile Access (Cloudflare Tunnel + Access)</h3>
-          <p className="text-xs text-zinc-400">
-            cloudflared: <span className="font-mono text-zinc-200">{cfInstalled ? 'installed' : 'not installed'}</span>
-          </p>
-          <div className="flex gap-2">
-            <input
-              value={cfHostname}
-              onChange={(e) => setCfHostname(e.target.value)}
-              placeholder="lab.yourdomain.com"
-              className="flex-1 rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
-            />
-            <button onClick={saveCf} className="rounded bg-zinc-800 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700">
-              Save
-            </button>
+        <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="flex items-center gap-2 text-sm font-medium text-zinc-200">
+              <Globe className="h-4 w-4 text-sky-400" /> Remote & Mobile Access (Cloudflare)
+            </h3>
+            <span
+              className={`rounded px-2 py-0.5 text-[11px] font-mono ${
+                cfInstalled ? 'bg-emerald-500/15 text-emerald-400' : 'bg-amber-500/15 text-amber-300'
+              }`}
+            >
+              cloudflared: {cfInstalled ? 'installed' : 'not installed'}
+            </span>
           </div>
-          <pre className="rounded bg-zinc-950 p-2 text-[11px] font-mono text-zinc-400 overflow-x-auto">{cfCmd}</pre>
+
+          {/* Option A: One-click Quick Tunnel */}
+          <div className="rounded border border-zinc-800 bg-zinc-950/60 p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-medium text-zinc-200">Option A: Instant Quick Tunnel (no domain needed)</div>
+                <div className="text-[11px] text-zinc-500">
+                  Creates a temporary public HTTPS URL for your phone or another computer.
+                </div>
+              </div>
+              <button
+                onClick={toggleQuickTunnel}
+                disabled={tunnelBusy || !cfInstalled}
+                className={`flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
+                  tunnelRunning
+                    ? 'bg-rose-600 text-white hover:bg-rose-500'
+                    : 'bg-emerald-600 text-white hover:bg-emerald-500'
+                }`}
+              >
+                {tunnelRunning ? <Square className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+                {tunnelBusy ? 'Working...' : tunnelRunning ? 'Stop Tunnel' : 'Start Quick Tunnel'}
+              </button>
+            </div>
+            {tunnelUrl && (
+              <div className="flex items-center justify-between gap-2 rounded border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs">
+                <a
+                  href={tunnelUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="flex items-center gap-1 font-mono text-emerald-300 underline truncate"
+                >
+                  {tunnelUrl} <ExternalLink className="h-3 w-3 shrink-0" />
+                </a>
+                <button
+                  type="button"
+                  onClick={() => copyText(tunnelUrl, 'tunnel URL')}
+                  className="text-[11px] text-zinc-300 hover:text-white"
+                >
+                  Copy
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Option B: Permanent domain + setup checklist */}
+          <div className="rounded border border-zinc-800 bg-zinc-950/60 p-3 space-y-2 text-[11px] text-zinc-400">
+            <div className="text-xs font-medium text-zinc-200">Option B: Permanent Domain + Cloudflare Access</div>
+            <ol className="list-decimal list-inside space-y-1.5 leading-relaxed">
+              <li>
+                <span className="text-zinc-200">Install cloudflared</span>{' '}
+                {cfInstalled ? (
+                  <span className="text-emerald-400">(already installed)</span>
+                ) : (
+                  <span className="inline-flex items-center gap-1">
+                    — run in terminal:
+                    <button
+                      type="button"
+                      onClick={() => copyText(cfInstallCmd, 'install command')}
+                      className="inline-flex items-center gap-1 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-200 hover:bg-zinc-700"
+                    >
+                      <Copy className="h-2.5 w-2.5" /> Copy install cmd
+                    </button>
+                  </span>
+                )}
+              </li>
+              <li>
+                <span className="text-zinc-200">Link your Cloudflare account:</span>{' '}
+                <code className="rounded bg-zinc-900 px-1 py-0.5 text-zinc-300">cloudflared tunnel login</code> then{' '}
+                <code className="rounded bg-zinc-900 px-1 py-0.5 text-zinc-300">cloudflared tunnel create jivvy-lab</code>
+              </li>
+              <li>
+                <span className="text-zinc-200">Point a subdomain</span> (requires a domain on Cloudflare DNS):{' '}
+                <code className="rounded bg-zinc-900 px-1 py-0.5 text-zinc-300">
+                  cloudflared tunnel route dns jivvy-lab {cfHostname || 'lab.yourdomain.com'}
+                </code>
+              </li>
+              <li>
+                <span className="text-zinc-200">Lock it behind login:</span> In Cloudflare Zero Trust → Access → Applications, add a Self-Hosted app for your hostname with your email policy.
+              </li>
+            </ol>
+            <div className="flex gap-2 pt-1">
+              <input
+                value={cfHostname}
+                onChange={(e) => setCfHostname(e.target.value)}
+                placeholder="lab.yourdomain.com"
+                className="flex-1 rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
+              />
+              <button onClick={saveCf} className="rounded bg-zinc-800 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700">
+                Save Hostname
+              </button>
+            </div>
+            <pre className="rounded bg-zinc-900/90 p-2 text-[11px] font-mono text-zinc-400 overflow-x-auto">{cfCmd}</pre>
+          </div>
         </div>
 
         <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
-          <h3 className="text-sm font-medium text-zinc-200">Portability (Proxmox / Backup)</h3>
-          <p className="text-xs text-zinc-400">Export or import research memory, experiments, and configuration.</p>
+          <h3 className="text-sm font-medium text-zinc-200">Portability & Bulk Exports</h3>
+          <p className="text-xs text-zinc-400">
+            Export recent or full bulk testing data (ZIP, Markdown report, CSV, or JSON) to share or back up.
+          </p>
           <div className="flex flex-wrap gap-2">
             <button
-              onClick={exportBundle}
+              onClick={() => downloadFile('/api/exports/bulk?format=zip', 'jivvy-bulk-export.zip')}
               className="flex items-center gap-1.5 rounded bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
+            >
+              <Package className="h-3.5 w-3.5" /> Bulk ZIP
+            </button>
+            <button
+              onClick={() => downloadFile('/api/exports/bulk?format=markdown', 'jivvy-bulk-report.md')}
+              className="flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-600"
+            >
+              <FileText className="h-3.5 w-3.5" /> Bulk Report (.md)
+            </button>
+            <button
+              onClick={() => downloadFile('/api/exports/bulk?format=csv', 'jivvy-bulk-experiments.csv')}
+              className="flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-600"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5" /> Bulk CSV
+            </button>
+            <button
+              onClick={() => downloadFile('/api/exports/recent?limit=10&format=markdown', 'jivvy-recent-10.md')}
+              className="flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-600"
+            >
+              <FileText className="h-3.5 w-3.5" /> Recent 10 (.md)
+            </button>
+            <button
+              onClick={exportBundle}
+              className="flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-600"
             >
               <Download className="h-3.5 w-3.5" /> Export JSON
             </button>

@@ -131,6 +131,21 @@ CREATE TABLE IF NOT EXISTS lab_settings (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS brain_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    params_count INTEGER NOT NULL DEFAULT 0,
+    epochs INTEGER NOT NULL DEFAULT 0,
+    final_accuracy REAL NOT NULL DEFAULT 0.0,
+    final_loss REAL NOT NULL DEFAULT 0.0,
+    avg_entropy REAL NOT NULL DEFAULT 0.0,
+    device TEXT NOT NULL DEFAULT 'cpu',
+    checkpoint_path TEXT NOT NULL DEFAULT '',
+    trace_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
 """
 
 

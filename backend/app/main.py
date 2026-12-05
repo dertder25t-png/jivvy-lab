@@ -2,25 +2,47 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import subprocess
+import threading
+import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .config import FRONTEND_DIST_DIR, HIDDEN_EVALS_DIR, RESOURCE_MODES
 from .db import db_session, init_db, sync_shared_state, utc_now
-from .services.cli_bridge import discover_cli_tools, invoke_cli_agent
+from .services.brain_live import get_live_brain_runs
+from .services.brain_smoke import probe_saved_brain, run_brain_smoke_test
+from .services.cli_bridge import (
+    discover_cli_tools,
+    get_agent_model_options,
+    invoke_cli_agent,
+    invoke_cli_agent_stream,
+)
 from .services.controller import (
     approve_and_lock_experiment,
     cancel_experiment,
     pause_experiment,
     resume_experiment,
     start_experiment,
+)
+from .services.exporter import (
+    build_brain_export_payload,
+    build_export_payload,
+    render_brain_csv,
+    render_brain_markdown,
+    render_brain_zip_bundle,
+    render_experiments_csv,
+    render_markdown_report,
+    render_zip_bundle,
 )
 from .services.git_history import annotate_commit, get_commit_diff, get_git_history, rollback_commit
 from .services.hardware import get_telemetry_snapshot, run_egpu_recover, run_egpu_unplug
@@ -97,6 +119,20 @@ class ChatSendReq(BaseModel):
     content: str
     session_id: str = "default"
     request_plan: bool = False
+    agent: str = "agy"
+    builder_agent: str = "claude"
+    permission_mode: str | None = None
+    include_context: bool = True
+    include_history: bool = True
+    model: str | None = None
+    builder_model: str | None = None
+    workflow_preset: str | None = None
+    attachments: list[dict[str, str]] | None = None
+
+
+class ChatDelegateReq(BaseModel):
+    builder_model: str | None = None
+    planner_model: str | None = None
 
 
 class AgentConfigUpdateReq(BaseModel):
@@ -111,6 +147,24 @@ class AgentInvokeReq(BaseModel):
     role: str
     prompt: str
     include_context: bool = True
+    conversation_id: str | None = None
+    model: str | None = None
+
+
+class ChatSteerReq(BaseModel):
+    message: str
+    mode: str = "interrupt"  # interrupt | followup
+
+
+class BrainSmokeTestReq(BaseModel):
+    title: str = "TinyDecisionTransformer Smoke Test"
+    epochs: int = 18
+    d_model: int = 32
+    seed: int = 42
+
+
+class BrainProbeReq(BaseModel):
+    tokens: list[str]
 
 
 class GitAnnotateReq(BaseModel):
@@ -377,6 +431,39 @@ def delete_memory(mem_id: int) -> dict[str, Any]:
 
 # ---------- Research Chat & Gemini -> Claude Delegation ----------
 
+@app.get("/api/chat/sessions")
+def list_chat_sessions() -> list[dict[str, Any]]:
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                s.session_id,
+                COUNT(*) AS message_count,
+                MAX(s.created_at) AS last_at,
+                (
+                    SELECT content FROM chat_messages u
+                    WHERE u.session_id = s.session_id AND u.sender = 'user'
+                    ORDER BY u.id ASC LIMIT 1
+                ) AS first_user_message,
+                (
+                    SELECT sender FROM chat_messages l
+                    WHERE l.session_id = s.session_id
+                    ORDER BY l.id DESC LIMIT 1
+                ) AS last_sender
+            FROM chat_messages s
+            GROUP BY s.session_id
+            ORDER BY last_at DESC
+            """
+        ).fetchall()
+    result: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        raw_preview = (item.pop("first_user_message", None) or "").strip().replace("\n", " ")
+        item["preview"] = raw_preview[:80]
+        result.append(item)
+    return result
+
+
 @app.get("/api/chat")
 def list_chat(session_id: str = "default") -> list[dict[str, Any]]:
     with db_session() as conn:
@@ -387,8 +474,142 @@ def list_chat(session_id: str = "default") -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+@app.delete("/api/chat")
+def clear_chat(session_id: str = "default") -> dict[str, Any]:
+    with db_session() as conn:
+        cur = conn.execute("DELETE FROM chat_messages WHERE session_id = ?", (session_id,))
+    return {"cleared": cur.rowcount, "session_id": session_id}
+
+
+CHAT_JOBS: dict[str, dict[str, Any]] = {}
+CHAT_JOBS_LOCK = threading.Lock()
+
+
+def _build_chat_history_block(session_id: str, limit: int = 8) -> str:
+    with db_session() as conn:
+        rows = conn.execute(
+            "SELECT sender, content FROM chat_messages WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+            (session_id, limit),
+        ).fetchall()
+    if not rows:
+        return ""
+    lines: list[str] = []
+    total = 0
+    for r in reversed(rows):
+        snippet = (r["content"] or "").strip().replace("\n", " ")[:450]
+        entry = f"- [{r['sender']}]: {snippet}"
+        if total + len(entry) > 3500:
+            break
+        lines.append(entry)
+        total += len(entry)
+    return "RECENT_CHAT_HISTORY:\n" + "\n".join(lines) if lines else ""
+
+
+WORKFLOW_PRESET_CONFIG: dict[str, tuple[str, str]] = {
+    "chat": ("Lead Researcher", ""),
+    "research": (
+        "Lead Researcher",
+        "Investigate the research question thoroughly using available lab state and codebase evidence. Summarize findings clearly with tables or citations where helpful.\n\n",
+    ),
+    "build": (
+        "Implementation Engineer",
+        "Produce a concise, actionable implementation plan for the following request. Include target files, exact changes, and verification steps.\n\n",
+    ),
+    "experiment": (
+        "Experiment Designer",
+        "Design a rigorous, reproducible experiment plan with hypothesis, parameters, metrics, and resource/VRAM considerations.\n\n",
+    ),
+    "debate": (
+        "Multi-Agent Critic",
+        "Analyze the proposal critically: present strongest arguments for, strongest counter-arguments/risks, and a concrete recommendation for handoff.\n\n",
+    ),
+    "autonomous": (
+        "Autonomous Research Coordinator",
+        "Break down the objective into sequential milestones, identify what can run safely now vs what requires human approval, and propose the execution plan.\n\n",
+    ),
+    "audit": (
+        "Implementation & Integrity Auditor",
+        "Audit the target code, recent changes, or experiment results for correctness, research integrity, regressions, and edge cases.\n\n",
+    ),
+}
+
+
+def _prepare_chat_prompt(req: ChatSendReq, history_block: str) -> tuple[str, str, str, str]:
+    preset = (req.workflow_preset or "").lower().strip()
+    if preset in WORKFLOW_PRESET_CONFIG:
+        role, prefix = WORKFLOW_PRESET_CONFIG[preset]
+    else:
+        role = "Strict Experiment Planner" if req.request_plan else "Lead Researcher"
+        prefix = (
+            "Produce a concise, actionable implementation plan for the following research request. "
+            "Include target files, exact changes, and verification steps.\n\n"
+            if req.request_plan
+            else ""
+        )
+
+    prompt = req.content
+    if req.attachments:
+        att_blocks: list[str] = []
+        for att in req.attachments[:5]:
+            name = str(att.get("name") or "attachment")[:120]
+            body = str(att.get("content") or "")[:6000]
+            if body:
+                att_blocks.append(f"[Attachment: {name}]\n```\n{body}\n```")
+        if att_blocks:
+            prompt = f"{prompt}\n\n" + "\n\n".join(att_blocks)
+
+    if history_block:
+        prompt = f"{history_block}\n\nUSER MESSAGE:\n{prompt}"
+    if prefix:
+        prompt = f"{prefix}{prompt}"
+
+    target_agent = req.agent if req.agent in ("agy", "claude", "gemini") else "agy"
+    builder_agent = (
+        req.builder_agent
+        if req.builder_agent in ("agy", "claude", "gemini")
+        else ("claude" if target_agent != "claude" else "agy")
+    )
+    return role, prompt, target_agent, builder_agent
+
+
+def _summarize_job_action(evt: dict[str, Any]) -> str | None:
+    etype = evt.get("type")
+    if etype == "phase" and evt.get("text"):
+        return str(evt["text"])[:120]
+    if etype == "tool_use":
+        name = str(evt.get("name") or "tool")
+        detail = str(evt.get("detail") or "")
+        return f"Tool: {name}" + (f" ({detail[:60]})" if detail else "")
+    if etype == "tool_result":
+        return f"Result: {evt.get('name') or 'tool'}"
+    if etype == "thinking":
+        return "Thinking..."
+    if etype == "text_delta":
+        return "Writing response..."
+    if etype == "error" and evt.get("text"):
+        return f"Error: {str(evt['text'])[:80]}"
+    return None
+
+
+def _push_job_event(job_id: str, evt: dict[str, Any]) -> None:
+    now = time.monotonic()
+    with CHAT_JOBS_LOCK:
+        job = CHAT_JOBS.get(job_id)
+        if not job:
+            return
+        if evt.get("type") != "heartbeat":
+            job["last_activity_at"] = now
+        if evt.get("conversation_id") and not job.get("conversation_id"):
+            job["conversation_id"] = str(evt["conversation_id"])
+        summary = _summarize_job_action(evt)
+        if summary:
+            job["last_action"] = summary
+        job["events"].append({"seq": len(job["events"]), "ts": round(now - job["started_at"], 2), **evt})
+
+
 @app.post("/api/chat/send")
 def send_chat(req: ChatSendReq) -> dict[str, Any]:
+    history_block = _build_chat_history_block(req.session_id) if req.include_history else ""
     with db_session() as conn:
         conn.execute(
             """
@@ -398,39 +619,236 @@ def send_chat(req: ChatSendReq) -> dict[str, Any]:
             (req.session_id, req.content, utc_now()),
         )
 
-    role = "Strict Experiment Planner" if req.request_plan else "Lead Researcher"
-    prompt = req.content
-    if req.request_plan:
-        prompt = (
-            "Produce a concise, actionable implementation plan for the following research request. "
-            "Include target files, exact changes, and verification steps.\n\nRequest: " + req.content
-        )
-
+    role, prompt, target_agent, builder_agent = _prepare_chat_prompt(req, history_block)
+    meta: dict[str, Any] = {
+        "builder_agent": builder_agent,
+        "planner_agent": target_agent,
+        "model": req.model or "",
+        "builder_model": req.builder_model or "",
+    }
     try:
-        res = invoke_cli_agent("gemini", role, prompt, include_context=True)
+        res = invoke_cli_agent(
+            target_agent,
+            role,
+            prompt,
+            include_context=req.include_context,
+            permission_mode=req.permission_mode,
+            model_override=req.model,
+        )
         reply_text = res["output"]
         plan_status = "proposed" if req.request_plan and res["status"] == "success" else "none"
-        plan_json = json.dumps({"plan_text": reply_text, "source_run_id": res["run_id"]}) if plan_status == "proposed" else "{}"
+        meta.update({
+            "source_run_id": res["run_id"],
+            "model": res.get("model", ""),
+            "duration_ms": res.get("duration_ms", 0),
+            "tokens_in": res.get("tokens_in", 0),
+            "tokens_out": res.get("tokens_out", 0),
+        })
+        if plan_status == "proposed":
+            meta["plan_text"] = reply_text
     except Exception as exc:
-        reply_text = f"[Gemini CLI unavailable/blocked: {exc}]"
+        reply_text = f"[{target_agent.upper()} CLI unavailable/blocked: {exc}]"
         plan_status = "none"
-        plan_json = "{}"
 
     with db_session() as conn:
         cur = conn.execute(
             """
             INSERT INTO chat_messages (session_id, sender, content, plan_json, plan_status, created_at)
-            VALUES (?, 'gemini', ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (req.session_id, reply_text, plan_json, plan_status, utc_now()),
+            (req.session_id, target_agent, reply_text, json.dumps(meta), plan_status, utc_now()),
         )
         msg_row = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (cur.lastrowid,)).fetchone()
     return dict(msg_row)
 
 
-@app.post("/api/chat/delegate/{msg_id}")
-def delegate_plan_to_claude(msg_id: int) -> dict[str, Any]:
-    """Approve Gemini's plan, delegate implementation to Claude, then request Gemini audit."""
+def _launch_chat_stream_job(
+    *,
+    session_id: str,
+    target_agent: str,
+    builder_agent: str,
+    role: str,
+    prompt: str,
+    model: str | None,
+    builder_model: str | None,
+    permission_mode: str | None,
+    include_context: bool,
+    request_plan: bool,
+    workflow_preset: str,
+    conversation_id: str | None = None,
+) -> str:
+    job_id = uuid.uuid4().hex[:12]
+    cancel_evt = threading.Event()
+    now = time.monotonic()
+    with CHAT_JOBS_LOCK:
+        CHAT_JOBS[job_id] = {
+            "job_id": job_id,
+            "session_id": session_id,
+            "agent": target_agent,
+            "builder_agent": builder_agent,
+            "model": model or "",
+            "builder_model": builder_model or "",
+            "permission_mode": permission_mode or "",
+            "role": role,
+            "status": "running",
+            "started_at": now,
+            "last_activity_at": now,
+            "last_action": f"Starting {target_agent.upper()}...",
+            "conversation_id": conversation_id or "",
+            "queued_messages": [],
+            "events": [],
+            "cancel_event": cancel_evt,
+            "message": None,
+            "error": None,
+        }
+
+    def worker() -> None:
+        current_prompt = prompt
+        current_conv = conversation_id or ""
+        current_role = role
+        is_first = True
+
+        while True:
+            _push_job_event(job_id, {
+                "type": "phase",
+                "agent": target_agent,
+                "model": model or "default",
+                "text": (
+                    f"Starting {target_agent.upper()} ({current_role})..."
+                    if is_first
+                    else f"Follow-up to {target_agent.upper()}..."
+                ),
+            })
+            meta: dict[str, Any] = {
+                "builder_agent": builder_agent,
+                "planner_agent": target_agent,
+                "model": model or "",
+                "builder_model": builder_model or "",
+                "role": current_role,
+                "workflow_preset": workflow_preset,
+            }
+            res_status = "error"
+            try:
+                res = invoke_cli_agent_stream(
+                    target_agent,
+                    current_role,
+                    current_prompt,
+                    include_context=include_context,
+                    permission_mode=permission_mode,
+                    model_override=model,
+                    on_event=lambda e: _push_job_event(job_id, e),
+                    cancel_event=cancel_evt,
+                    conversation_id=current_conv or None,
+                )
+                res_status = res["status"]
+                if res.get("conversation_id"):
+                    current_conv = str(res["conversation_id"])
+                reply_text = res["output"]
+                plan_status = "proposed" if request_plan and res_status == "success" else "none"
+                meta.update({
+                    "source_run_id": res["run_id"],
+                    "model": res.get("model", ""),
+                    "duration_ms": res.get("duration_ms", 0),
+                    "tokens_in": res.get("tokens_in", 0),
+                    "tokens_out": res.get("tokens_out", 0),
+                    "trace": res.get("trace", []),
+                    "run_status": res_status,
+                    "conversation_id": current_conv,
+                })
+                if plan_status == "proposed":
+                    meta["plan_text"] = reply_text
+            except Exception as exc:
+                reply_text = f"[{target_agent.upper()} CLI unavailable/blocked: {exc}]"
+                plan_status = "none"
+                _push_job_event(job_id, {"type": "error", "text": str(exc)})
+
+            with db_session() as conn:
+                cur2 = conn.execute(
+                    """
+                    INSERT INTO chat_messages (session_id, sender, content, plan_json, plan_status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (session_id, target_agent, reply_text, json.dumps(meta), plan_status, utc_now()),
+                )
+                msg_row = dict(conn.execute("SELECT * FROM chat_messages WHERE id = ?", (cur2.lastrowid,)).fetchone())
+
+            next_msg: str | None = None
+            if not cancel_evt.is_set():
+                with CHAT_JOBS_LOCK:
+                    j = CHAT_JOBS.get(job_id)
+                    if j and j["queued_messages"]:
+                        next_msg = str(j["queued_messages"].pop(0))
+                        j["conversation_id"] = current_conv
+            if next_msg:
+                with db_session() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO chat_messages (session_id, sender, content, plan_json, plan_status, created_at)
+                        VALUES (?, 'user', ?, ?, 'none', ?)
+                        """,
+                        (session_id, next_msg, json.dumps({"direct_agent": target_agent}), utc_now()),
+                    )
+                current_prompt = (
+                    next_msg
+                    if current_conv
+                    else f"Previous response:\n{reply_text[:1500]}\n\nDirect follow-up from user:\n{next_msg}"
+                )
+                is_first = False
+                continue
+
+            final_job_status = "cancelled" if res_status == "cancelled" or cancel_evt.is_set() else "done"
+            with CHAT_JOBS_LOCK:
+                if job_id in CHAT_JOBS:
+                    CHAT_JOBS[job_id]["status"] = final_job_status
+                    CHAT_JOBS[job_id]["message"] = msg_row
+                    CHAT_JOBS[job_id]["conversation_id"] = current_conv
+            _push_job_event(job_id, {"type": "done", "status": final_job_status, "message": msg_row})
+            break
+
+    threading.Thread(target=worker, daemon=True).start()
+    return job_id
+
+
+@app.post("/api/chat/send-async")
+def send_chat_async(req: ChatSendReq) -> dict[str, Any]:
+    history_block = _build_chat_history_block(req.session_id) if req.include_history else ""
+    user_meta = {
+        "workflow_preset": req.workflow_preset or "",
+        "attachments": [
+            {"name": str(a.get("name") or "file")[:120], "size": len(str(a.get("content") or ""))}
+            for a in (req.attachments or [])[:5]
+        ],
+    }
+    with db_session() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO chat_messages (session_id, sender, content, plan_json, plan_status, created_at)
+            VALUES (?, 'user', ?, ?, 'none', ?)
+            """,
+            (req.session_id, req.content, json.dumps(user_meta), utc_now()),
+        )
+        user_msg = dict(conn.execute("SELECT * FROM chat_messages WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+    role, prompt, target_agent, builder_agent = _prepare_chat_prompt(req, history_block)
+    job_id = _launch_chat_stream_job(
+        session_id=req.session_id,
+        target_agent=target_agent,
+        builder_agent=builder_agent,
+        role=role,
+        prompt=prompt,
+        model=req.model,
+        builder_model=req.builder_model,
+        permission_mode=req.permission_mode,
+        include_context=req.include_context,
+        request_plan=req.request_plan,
+        workflow_preset=req.workflow_preset or "",
+    )
+    return {"job_id": job_id, "user_message": user_msg}
+
+
+@app.post("/api/chat/delegate-async/{msg_id}")
+def delegate_plan_async(msg_id: int, req: ChatDelegateReq | None = None) -> dict[str, Any]:
+    """Approve proposed plan and stream builder + auditor execution asynchronously."""
     with db_session() as conn:
         row = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (msg_id,)).fetchone()
         if not row:
@@ -438,19 +856,308 @@ def delegate_plan_to_claude(msg_id: int) -> dict[str, Any]:
         msg = dict(row)
         conn.execute("UPDATE chat_messages SET plan_status = 'delegated' WHERE id = ?", (msg_id,))
 
+    try:
+        pmeta = json.loads(msg.get("plan_json") or "{}")
+    except Exception:
+        pmeta = {}
+    planner_agent = pmeta.get("planner_agent") or msg.get("sender") or "agy"
+    builder_agent = pmeta.get("builder_agent") or ("agy" if planner_agent == "claude" else "claude")
+    builder_model = (req.builder_model if req and req.builder_model is not None else pmeta.get("builder_model")) or None
+    planner_model = (req.planner_model if req and req.planner_model is not None else pmeta.get("model")) or None
+
+    job_id = uuid.uuid4().hex[:12]
+    cancel_evt = threading.Event()
+    now = time.monotonic()
+    with CHAT_JOBS_LOCK:
+        CHAT_JOBS[job_id] = {
+            "job_id": job_id,
+            "session_id": msg["session_id"],
+            "agent": builder_agent,
+            "builder_agent": builder_agent,
+            "model": builder_model or "",
+            "builder_model": builder_model or "",
+            "permission_mode": "acceptEdits",
+            "role": "Implementation Engineer",
+            "status": "running",
+            "started_at": now,
+            "last_activity_at": now,
+            "last_action": f"Building plan with {builder_agent.upper()}...",
+            "conversation_id": "",
+            "queued_messages": [],
+            "events": [],
+            "cancel_event": cancel_evt,
+            "message": None,
+            "error": None,
+        }
+
+    def worker() -> None:
+        plan_prompt = f"Implement the following approved research plan faithfully and minimally:\n\n{msg['content']}"
+        _push_job_event(job_id, {
+            "type": "phase",
+            "agent": builder_agent,
+            "model": builder_model or "default",
+            "text": f"Phase 1/2: {builder_agent.upper()} building plan...",
+        })
+        build_meta: dict[str, Any] = {"role": "Implementation Engineer"}
+        try:
+            build_res = invoke_cli_agent_stream(
+                builder_agent,
+                "Implementation Engineer",
+                plan_prompt,
+                include_context=True,
+                permission_mode="acceptEdits",
+                model_override=builder_model,
+                on_event=lambda e: _push_job_event(job_id, e),
+                cancel_event=cancel_evt,
+            )
+            build_out = build_res["output"]
+            final_status = "implemented" if build_res["status"] == "success" else "proposed"
+            build_meta.update({
+                "model": build_res.get("model", ""),
+                "duration_ms": build_res.get("duration_ms", 0),
+                "tokens_in": build_res.get("tokens_in", 0),
+                "tokens_out": build_res.get("tokens_out", 0),
+                "trace": build_res.get("trace", []),
+            })
+        except Exception as exc:
+            build_out = f"[{builder_agent.upper()} CLI unavailable/blocked: {exc}]"
+            final_status = "proposed"
+            _push_job_event(job_id, {"type": "error", "text": str(exc)})
+
+        with db_session() as conn:
+            conn.execute("UPDATE chat_messages SET plan_status = ? WHERE id = ?", (final_status, msg_id))
+            conn.execute(
+                """
+                INSERT INTO chat_messages (session_id, sender, content, plan_json, plan_status, created_at)
+                VALUES (?, ?, ?, ?, 'none', ?)
+                """,
+                (msg["session_id"], builder_agent, build_out, json.dumps(build_meta), utc_now()),
+            )
+
+        if final_status == "implemented" and not cancel_evt.is_set():
+            _push_job_event(job_id, {
+                "type": "phase",
+                "agent": planner_agent,
+                "model": planner_model or "default",
+                "text": f"Phase 2/2: {planner_agent.upper()} auditing diff...",
+            })
+            diff = get_commit_diff("HEAD")[:3500]
+            try:
+                audit_res = invoke_cli_agent_stream(
+                    planner_agent,
+                    "Implementation Auditor",
+                    f"Audit this implementation summary and recent diff for research integrity and bugs:\n\nBuilder ({builder_agent}) output:\n{build_out[:1200]}\n\nDiff:\n{diff}",
+                    include_context=False,
+                    model_override=planner_model,
+                    on_event=lambda e: _push_job_event(job_id, e),
+                    cancel_event=cancel_evt,
+                )
+                audit_out = audit_res["output"]
+                audit_meta = {
+                    "role": "Implementation Auditor",
+                    "model": audit_res.get("model", ""),
+                    "duration_ms": audit_res.get("duration_ms", 0),
+                    "tokens_in": audit_res.get("tokens_in", 0),
+                    "tokens_out": audit_res.get("tokens_out", 0),
+                    "trace": audit_res.get("trace", []),
+                }
+                with db_session() as conn:
+                    conn.execute("UPDATE chat_messages SET plan_status = 'audited' WHERE id = ?", (msg_id,))
+                    conn.execute(
+                        """
+                        INSERT INTO chat_messages (session_id, sender, content, plan_json, plan_status, created_at)
+                        VALUES (?, ?, ?, ?, 'none', ?)
+                        """,
+                        (msg["session_id"], planner_agent, f"[AUDIT]\n{audit_out}", json.dumps(audit_meta), utc_now()),
+                    )
+            except Exception as exc:
+                _push_job_event(job_id, {"type": "error", "text": f"Audit error: {exc}"})
+
+        final_job_status = "cancelled" if cancel_evt.is_set() else "done"
+        with CHAT_JOBS_LOCK:
+            if job_id in CHAT_JOBS:
+                CHAT_JOBS[job_id]["status"] = final_job_status
+        _push_job_event(job_id, {"type": "done", "status": final_job_status})
+
+    threading.Thread(target=worker, daemon=True).start()
+    return {"job_id": job_id, "msg_id": msg_id}
+
+
+@app.get("/api/chat/stream/{job_id}")
+async def stream_chat_job(job_id: str) -> StreamingResponse:
+    with CHAT_JOBS_LOCK:
+        if job_id not in CHAT_JOBS:
+            raise HTTPException(status_code=404, detail="Chat job not found")
+
+    async def event_gen():
+        idx = 0
+        last_ping = time.monotonic()
+        while True:
+            with CHAT_JOBS_LOCK:
+                job = CHAT_JOBS.get(job_id)
+                if not job:
+                    break
+                events = job["events"][idx:]
+                status = job["status"]
+            for evt in events:
+                idx += 1
+                yield f"data: {json.dumps(evt)}\n\n"
+                last_ping = time.monotonic()
+            if status != "running" and not events:
+                break
+            if time.monotonic() - last_ping > 5.0:
+                yield "event: ping\ndata: {}\n\n"
+                last_ping = time.monotonic()
+            await asyncio.sleep(0.15)
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
+
+
+@app.get("/api/chat/jobs/active")
+def list_active_chat_jobs(session_id: str | None = None) -> list[dict[str, Any]]:
+    now = time.monotonic()
+    with CHAT_JOBS_LOCK:
+        out: list[dict[str, Any]] = []
+        for j in CHAT_JOBS.values():
+            if j["status"] != "running" or (session_id is not None and j["session_id"] != session_id):
+                continue
+            last_act = float(j.get("last_activity_at") or j["started_at"])
+            idle_s = round(max(0.0, now - last_act), 1)
+            out.append({
+                "job_id": j["job_id"],
+                "session_id": j["session_id"],
+                "agent": j["agent"],
+                "model": j["model"],
+                "role": j["role"],
+                "status": j["status"],
+                "elapsed_s": round(now - j["started_at"], 1),
+                "idle_s": idle_s,
+                "stalled": idle_s >= 45.0,
+                "last_action": j.get("last_action") or "Running...",
+                "event_count": len(j.get("events") or []),
+                "conversation_id": j.get("conversation_id") or "",
+                "queued_count": len(j.get("queued_messages") or []),
+            })
+        return out
+
+
+@app.post("/api/chat/jobs/{job_id}/message")
+def steer_chat_job(job_id: str, req: ChatSteerReq) -> dict[str, Any]:
+    """Send a direct message to a running/recent agent job (interrupt & redirect, or queue follow-up)."""
+    msg_text = req.message.strip()
+    if not msg_text:
+        raise HTTPException(status_code=400, detail="Message cannot be empty")
+
+    with CHAT_JOBS_LOCK:
+        job = CHAT_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Chat job not found")
+        is_running = job["status"] == "running"
+        if is_running and req.mode == "followup":
+            job.setdefault("queued_messages", []).append(msg_text)
+            qlen = len(job["queued_messages"])
+            agent_name = str(job["agent"])
+        else:
+            if is_running:
+                job["cancel_event"].set()
+            session_id = str(job["session_id"])
+            agent_name = str(job["agent"])
+            builder_agent = str(job.get("builder_agent") or "claude")
+            model = str(job.get("model") or "") or None
+            builder_model = str(job.get("builder_model") or "") or None
+            perm = str(job.get("permission_mode") or "") or None
+            role = str(job.get("role") or "Direct Chat")
+            conv_id = str(job.get("conversation_id") or "") or None
+            recent_txt = "".join(
+                str(e.get("text") or "")
+                for e in job.get("events", [])
+                if e.get("type") == "text_delta"
+            )[-1000:]
+
+    if is_running and req.mode == "followup":
+        _push_job_event(job_id, {
+            "type": "phase",
+            "agent": agent_name,
+            "text": f"Queued direct follow-up ({qlen}): {msg_text[:80]}",
+        })
+        return {"job_id": job_id, "queued": True, "new_job_id": None}
+
+    with db_session() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO chat_messages (session_id, sender, content, plan_json, plan_status, created_at)
+            VALUES (?, 'user', ?, ?, 'none', ?)
+            """,
+            (session_id, msg_text, json.dumps({"direct_agent": agent_name, "steered_from_job": job_id}), utc_now()),
+        )
+        user_msg = dict(conn.execute("SELECT * FROM chat_messages WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+    steer_prompt = (
+        msg_text
+        if conv_id
+        else (
+            f"The user interrupted your previous run to send a direct message.\n"
+            + (f"Partial output so far:\n{recent_txt}\n\n" if recent_txt else "")
+            + f"Direct message from user:\n{msg_text}"
+        )
+    )
+    new_job_id = _launch_chat_stream_job(
+        session_id=session_id,
+        target_agent=agent_name,
+        builder_agent=builder_agent,
+        role=role,
+        prompt=steer_prompt,
+        model=model,
+        builder_model=builder_model,
+        permission_mode=perm,
+        include_context=True,
+        request_plan=False,
+        workflow_preset="chat",
+        conversation_id=conv_id,
+    )
+    return {"job_id": job_id, "queued": False, "new_job_id": new_job_id, "user_message": user_msg}
+
+
+@app.post("/api/chat/cancel/{job_id}")
+def cancel_chat_job(job_id: str) -> dict[str, Any]:
+    with CHAT_JOBS_LOCK:
+        job = CHAT_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Chat job not found")
+        job["cancel_event"].set()
+    return {"job_id": job_id, "cancelling": True}
+
+
+@app.post("/api/chat/delegate/{msg_id}")
+def delegate_plan_to_claude(msg_id: int) -> dict[str, Any]:
+    """Approve proposed plan, delegate implementation to the configured builder agent, then audit."""
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (msg_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Message not found")
+        msg = dict(row)
+        conn.execute("UPDATE chat_messages SET plan_status = 'delegated' WHERE id = ?", (msg_id,))
+
+    try:
+        pmeta = json.loads(msg.get("plan_json") or "{}")
+    except Exception:
+        pmeta = {}
+    planner_agent = pmeta.get("planner_agent") or msg.get("sender") or "agy"
+    builder_agent = pmeta.get("builder_agent") or ("agy" if planner_agent == "claude" else "claude")
+
     plan_prompt = f"Implement the following approved research plan faithfully and minimally:\n\n{msg['content']}"
     try:
-        claude_res = invoke_cli_agent(
-            "claude",
+        build_res = invoke_cli_agent(
+            builder_agent,
             "Implementation Engineer",
             plan_prompt,
             include_context=True,
             permission_mode="acceptEdits",
         )
-        claude_out = claude_res["output"]
-        final_status = "implemented" if claude_res["status"] == "success" else "proposed"
+        build_out = build_res["output"]
+        final_status = "implemented" if build_res["status"] == "success" else "proposed"
     except Exception as exc:
-        claude_out = f"[Claude CLI unavailable/blocked: {exc}]"
+        build_out = f"[{builder_agent.upper()} CLI unavailable/blocked: {exc}]"
         final_status = "proposed"
 
     with db_session() as conn:
@@ -458,20 +1165,20 @@ def delegate_plan_to_claude(msg_id: int) -> dict[str, Any]:
         conn.execute(
             """
             INSERT INTO chat_messages (session_id, sender, content, plan_json, plan_status, created_at)
-            VALUES (?, 'claude', ?, '{}', 'none', ?)
+            VALUES (?, ?, ?, '{}', 'none', ?)
             """,
-            (msg["session_id"], claude_out, utc_now()),
+            (msg["session_id"], builder_agent, build_out, utc_now()),
         )
 
-    # Trigger Gemini audit if Claude succeeded
+    # Trigger planner/auditor review if build succeeded
     audit_out = ""
     if final_status == "implemented":
         diff = get_commit_diff("HEAD")[:3500]
         try:
             audit_res = invoke_cli_agent(
-                "gemini",
+                planner_agent,
                 "Implementation Auditor",
-                f"Audit this implementation summary and recent diff for research integrity and bugs:\n\nClaude output:\n{claude_out[:1200]}\n\nDiff:\n{diff}",
+                f"Audit this implementation summary and recent diff for research integrity and bugs:\n\nBuilder ({builder_agent}) output:\n{build_out[:1200]}\n\nDiff:\n{diff}",
                 include_context=False,
             )
             audit_out = audit_res["output"]
@@ -480,14 +1187,20 @@ def delegate_plan_to_claude(msg_id: int) -> dict[str, Any]:
                 conn.execute(
                     """
                     INSERT INTO chat_messages (session_id, sender, content, plan_json, plan_status, created_at)
-                    VALUES (?, 'gemini', ?, '{}', 'none', ?)
+                    VALUES (?, ?, ?, '{}', 'none', ?)
                     """,
-                    (msg["session_id"], f"[AUDIT]\n{audit_out}", utc_now()),
+                    (msg["session_id"], planner_agent, f"[AUDIT]\n{audit_out}", utc_now()),
                 )
         except Exception:
             pass
 
-    return {"msg_id": msg_id, "status": final_status, "claude_output": claude_out, "audit_output": audit_out}
+    return {
+        "msg_id": msg_id,
+        "status": final_status,
+        "builder_agent": builder_agent,
+        "claude_output": build_out,
+        "audit_output": audit_out,
+    }
 
 
 # ---------- Agent Manager ----------
@@ -498,6 +1211,11 @@ def get_agents() -> dict[str, Any]:
         configs = [dict(r) for r in conn.execute("SELECT * FROM agent_configs ORDER BY agent").fetchall()]
         runs = [dict(r) for r in conn.execute("SELECT * FROM agent_runs ORDER BY id DESC LIMIT 40").fetchall()]
     return {"configs": configs, "runs": runs, "cli_tools": discover_cli_tools()}
+
+
+@app.get("/api/agents/models")
+def get_agent_models() -> dict[str, list[dict[str, str]]]:
+    return get_agent_model_options()
 
 
 @app.patch("/api/agents/{agent}")
@@ -530,7 +1248,14 @@ def update_agent_config(agent: str, req: AgentConfigUpdateReq) -> dict[str, Any]
 @app.post("/api/agents/invoke")
 def api_invoke_agent(req: AgentInvokeReq) -> dict[str, Any]:
     try:
-        return invoke_cli_agent(req.agent, req.role, req.prompt, include_context=req.include_context)
+        return invoke_cli_agent(
+            req.agent,
+            req.role,
+            req.prompt,
+            include_context=req.include_context,
+            model_override=req.model,
+            conversation_id=req.conversation_id,
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -580,17 +1305,218 @@ def resolve_watchdog_event(event_id: int) -> dict[str, Any]:
 
 # ---------- Portability & Mobile Access (Cloudflare Tunnel + Access) ----------
 
+def _export_response(
+    payload: dict[str, Any],
+    fmt: str,
+    prefix: str,
+    include_logs: bool = False,
+    download: bool = True,
+) -> Response:
+    fmt_norm = fmt.lower().strip()
+    date_tag = utc_now()[:10]
+    if fmt_norm == "json":
+        content = json.dumps(payload, indent=2)
+        media = "application/json"
+        ext = "json"
+    elif fmt_norm == "csv":
+        content = render_experiments_csv(payload.get("experiments", []))
+        media = "text/csv; charset=utf-8"
+        ext = "csv"
+    elif fmt_norm in ("md", "markdown"):
+        title = (
+            f"Jivvy AI Research Lab — Recent {len(payload.get('experiments', []))} Tests"
+            if payload.get("scope") == "recent"
+            else "Jivvy AI Research Lab — Bulk Research Export"
+        )
+        content = render_markdown_report(payload, title=title)
+        media = "text/markdown; charset=utf-8"
+        ext = "md"
+    elif fmt_norm == "zip":
+        content = render_zip_bundle(payload, include_logs=include_logs)
+        media = "application/zip"
+        ext = "zip"
+    else:
+        raise HTTPException(status_code=400, detail=f"Unsupported export format: {fmt}")
+
+    headers = {}
+    if download:
+        headers["Content-Disposition"] = f'attachment; filename="{prefix}-{date_tag}.{ext}"'
+    return Response(content=content, media_type=media, headers=headers)
+
+
+@app.get("/api/exports/recent")
+def export_recent_testing(
+    limit: int = 10,
+    format: str = "json",
+    status: str | None = None,
+    source: str | None = None,
+    download: bool = True,
+) -> Response:
+    """Export recent testing info and experiments in JSON, CSV, Markdown, or ZIP."""
+    clamped_limit = max(1, min(limit, 100))
+    payload = build_export_payload(limit=clamped_limit, status=status or None, source=source or None)
+    return _export_response(payload, format, f"jivvy-recent-{clamped_limit}", download=download)
+
+
+@app.get("/api/exports/bulk")
+def export_bulk_testing(
+    format: str = "zip",
+    status: str | None = None,
+    source: str | None = None,
+    include_logs: bool = False,
+    download: bool = True,
+) -> Response:
+    """Bulk export all testing info, experiments, and research memory to share with others."""
+    payload = build_export_payload(limit=None, status=status or None, source=source or None)
+    return _export_response(payload, format, "jivvy-bulk-export", include_logs=include_logs, download=download)
+
+
+# ---------- Agent Brain Smoke Test & Thinking Export ----------
+
+def _brain_export_response(payload: dict[str, Any], fmt: str, prefix: str, download: bool = True) -> Response:
+    fmt_norm = fmt.lower().strip()
+    date_tag = utc_now()[:10]
+    if fmt_norm in ("md", "markdown"):
+        content: bytes | str = render_brain_markdown(payload)
+        media = "text/markdown; charset=utf-8"
+        ext = "md"
+    elif fmt_norm == "csv":
+        content = render_brain_csv(payload)
+        media = "text/csv; charset=utf-8"
+        ext = "csv"
+    elif fmt_norm == "zip":
+        content = render_brain_zip_bundle(payload)
+        media = "application/zip"
+        ext = "zip"
+    elif fmt_norm == "json":
+        content = json.dumps(payload, indent=2)
+        media = "application/json; charset=utf-8"
+        ext = "json"
+    else:
+        raise HTTPException(400, f"Unsupported export format '{fmt}'. Use json, csv, markdown, or zip.")
+
+    headers = {}
+    if download:
+        headers["Content-Disposition"] = f'attachment; filename="{prefix}-{date_tag}.{ext}"'
+    return Response(content=content, media_type=media, headers=headers)
+
+
+@app.get("/api/brain/live-runs")
+def live_brain_runs(limit: int = 5) -> dict[str, Any]:
+    """Read-only live view of active/recent tests and parsed model decision-making."""
+    return get_live_brain_runs(limit=max(1, min(limit, 20)))
+
+
+@app.get("/api/brain/sessions")
+def list_brain_sessions() -> list[dict[str, Any]]:
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, title, model_name, params_count, epochs, final_accuracy, final_loss, avg_entropy, device, created_at
+            FROM brain_sessions
+            ORDER BY id DESC
+            """
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/brain/sessions/{session_id}")
+def get_brain_session(session_id: int) -> dict[str, Any]:
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM brain_sessions WHERE id = ?", (session_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Brain session not found")
+    d = dict(row)
+    d["trace"] = json.loads(d.pop("trace_json", "{}") or "{}")
+    return d
+
+
+@app.post("/api/brain/smoke-test")
+def create_brain_smoke_test(req: BrainSmokeTestReq) -> dict[str, Any]:
+    result = run_brain_smoke_test(
+        title=req.title.strip() or "TinyDecisionTransformer Smoke Test",
+        epochs=req.epochs,
+        d_model=req.d_model,
+        seed=req.seed,
+    )
+    now = utc_now()
+    with db_session() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO brain_sessions
+            (title, model_name, params_count, epochs, final_accuracy, final_loss, avg_entropy, device, checkpoint_path, trace_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                result["title"],
+                result["model_name"],
+                result["params_count"],
+                result["epochs"],
+                result["final_accuracy"],
+                result["final_loss"],
+                result["avg_entropy"],
+                result["device"],
+                result["checkpoint_path"],
+                json.dumps(result["trace"]),
+                now,
+            ),
+        )
+        sid = cur.lastrowid
+    return {
+        "id": sid,
+        "title": result["title"],
+        "model_name": result["model_name"],
+        "params_count": result["params_count"],
+        "epochs": result["epochs"],
+        "final_accuracy": result["final_accuracy"],
+        "final_loss": result["final_loss"],
+        "avg_entropy": result["avg_entropy"],
+        "device": result["device"],
+        "created_at": now,
+        "trace": result["trace"],
+    }
+
+
+@app.post("/api/brain/sessions/{session_id}/probe")
+def probe_brain_session(session_id: int, req: BrainProbeReq) -> dict[str, Any]:
+    with db_session() as conn:
+        row = conn.execute("SELECT checkpoint_path FROM brain_sessions WHERE id = ?", (session_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Brain session not found")
+    ckpt = row["checkpoint_path"]
+    if not ckpt or not Path(ckpt).exists():
+        raise HTTPException(400, "Checkpoint not available for this session; run a new smoke test.")
+    return probe_saved_brain(ckpt, req.tokens)
+
+
+@app.delete("/api/brain/sessions/{session_id}")
+def delete_brain_session(session_id: int) -> dict[str, Any]:
+    with db_session() as conn:
+        cur = conn.execute("DELETE FROM brain_sessions WHERE id = ?", (session_id,))
+    if cur.rowcount == 0:
+        raise HTTPException(404, "Brain session not found")
+    return {"deleted": True, "id": session_id}
+
+
+@app.get("/api/exports/brain")
+def export_all_brain_thinking(format: str = "zip", download: bool = True) -> Response:
+    """Export all AI model thinking sessions as a whole (JSON, Markdown, CSV, or ZIP)."""
+    payload = build_brain_export_payload(session_id=None)
+    return _brain_export_response(payload, format, "jivvy-model-thinking-all", download=download)
+
+
+@app.get("/api/exports/brain/{session_id}")
+def export_single_brain_thinking(session_id: int, format: str = "zip", download: bool = True) -> Response:
+    """Export a single AI model thinking session as a whole."""
+    payload = build_brain_export_payload(session_id=session_id)
+    if not payload["sessions"]:
+        raise HTTPException(404, "Brain session not found")
+    return _brain_export_response(payload, format, f"jivvy-model-thinking-{session_id}", download=download)
+
+
 @app.get("/api/portability/export")
 def export_research_bundle() -> dict[str, Any]:
-    with db_session() as conn:
-        return {
-            "exported_at": utc_now(),
-            "experiments": [dict(r) for r in conn.execute("SELECT * FROM experiments ORDER BY id").fetchall()],
-            "research_memory": [dict(r) for r in conn.execute("SELECT * FROM research_memory ORDER BY id").fetchall()],
-            "agent_configs": [dict(r) for r in conn.execute("SELECT * FROM agent_configs").fetchall()],
-            "dev_annotations": [dict(r) for r in conn.execute("SELECT * FROM dev_annotations").fetchall()],
-            "lab_settings": [dict(r) for r in conn.execute("SELECT * FROM lab_settings").fetchall()],
-        }
+    return build_export_payload(limit=None)
 
 
 @app.post("/api/portability/import")
@@ -598,6 +1524,9 @@ def import_research_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
     imported = {"research_memory": 0, "experiments": 0}
     with db_session() as conn:
         for m in bundle.get("research_memory", []):
+            tags_raw = m.get("tags_json")
+            if tags_raw is None:
+                tags_raw = json.dumps(m.get("tags", []))
             conn.execute(
                 """
                 INSERT INTO research_memory (category, title, summary, tags_json, status, evidence, created_at, updated_at)
@@ -607,7 +1536,7 @@ def import_research_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
                     m["category"],
                     m["title"],
                     m["summary"],
-                    m.get("tags_json", "[]"),
+                    tags_raw,
                     m.get("status", "active"),
                     m.get("evidence", ""),
                     m.get("created_at", utc_now()),
@@ -616,6 +1545,15 @@ def import_research_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
             )
             imported["research_memory"] += 1
         for e in bundle.get("experiments", []):
+            args_raw = e.get("args_json")
+            if args_raw is None:
+                args_raw = json.dumps(e.get("args", []))
+            spec_raw = e.get("spec_json")
+            if spec_raw is None:
+                spec_raw = json.dumps(e.get("spec", {}))
+            metrics_raw = e.get("metrics_json")
+            if metrics_raw is None:
+                metrics_raw = json.dumps(e.get("metrics", {}))
             conn.execute(
                 """
                 INSERT INTO experiments
@@ -625,9 +1563,9 @@ def import_research_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
                 (
                     e["title"],
                     e.get("hypothesis", ""),
-                    e["script_path"],
-                    e.get("args_json", "[]"),
-                    e.get("spec_json", "{}"),
+                    e.get("script_path", ""),
+                    args_raw,
+                    spec_raw,
                     e.get("spec_hash", ""),
                     e.get("benchmark_hash", ""),
                     e.get("locked", 0),
@@ -636,8 +1574,8 @@ def import_research_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
                     e.get("priority", 5),
                     e.get("use_egpu", 1),
                     e.get("compute_budget_s", 300),
-                    e.get("metrics_json", "{}"),
-                    e.get("negative_result_notes", ""),
+                    metrics_raw,
+                    e.get("negative_result_notes", e.get("notes", "")),
                     e.get("created_at", utc_now()),
                 ),
             )
@@ -646,17 +1584,90 @@ def import_research_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
     return {"imported": imported}
 
 
+_TUNNEL_LOCK = threading.Lock()
+_TUNNEL_PROC: subprocess.Popen[str] | None = None
+_TUNNEL_URL = ""
+_TRYCF_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+_CF_INSTALL_CMD = (
+    "curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb "
+    "-o /tmp/cloudflared.deb && sudo dpkg -i /tmp/cloudflared.deb"
+)
+
+
+def _tunnel_running() -> bool:
+    return _TUNNEL_PROC is not None and _TUNNEL_PROC.poll() is None
+
+
+def _read_tunnel_output(proc: subprocess.Popen[str]) -> None:
+    global _TUNNEL_URL
+    if not proc.stdout:
+        return
+    for line in proc.stdout:
+        m = _TRYCF_RE.search(line)
+        if m:
+            _TUNNEL_URL = m.group(0)
+
+
 @app.get("/api/portability/cloudflare")
 def get_cloudflare_config() -> dict[str, Any]:
     with db_session() as conn:
         row = conn.execute("SELECT value_json FROM lab_settings WHERE key='cloudflare_tunnel'").fetchone()
         cfg = json.loads(row["value_json"]) if row else {"hostname": "", "access_aud": "", "enabled": False}
     tools = discover_cli_tools()
+    running = _tunnel_running()
     return {
         "config": cfg,
         "cloudflared_installed": tools["cloudflared"]["installed"],
         "tunnel_command": "cloudflared tunnel --url http://127.0.0.1:8420",
+        "install_command": _CF_INSTALL_CMD,
+        "quick_tunnel_running": running,
+        "quick_tunnel_url": _TUNNEL_URL if running else "",
     }
+
+
+@app.post("/api/portability/cloudflare/quick-tunnel/start")
+def start_quick_tunnel() -> dict[str, Any]:
+    global _TUNNEL_PROC, _TUNNEL_URL
+    tools = discover_cli_tools()
+    cf = tools.get("cloudflared", {})
+    if not cf.get("installed"):
+        raise HTTPException(
+            status_code=400,
+            detail="cloudflared is not installed. Run the install command shown in System & PWA first.",
+        )
+    with _TUNNEL_LOCK:
+        if _tunnel_running():
+            return {"running": True, "url": _TUNNEL_URL}
+        _TUNNEL_URL = ""
+        _TUNNEL_PROC = subprocess.Popen(
+            [cf["path"], "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8420"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        threading.Thread(target=_read_tunnel_output, args=(_TUNNEL_PROC,), daemon=True).start()
+
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        if _TUNNEL_URL or not _tunnel_running():
+            break
+        time.sleep(0.25)
+    return {"running": _tunnel_running(), "url": _TUNNEL_URL}
+
+
+@app.post("/api/portability/cloudflare/quick-tunnel/stop")
+def stop_quick_tunnel() -> dict[str, Any]:
+    global _TUNNEL_PROC, _TUNNEL_URL
+    with _TUNNEL_LOCK:
+        if _TUNNEL_PROC is not None and _TUNNEL_PROC.poll() is None:
+            _TUNNEL_PROC.terminate()
+            try:
+                _TUNNEL_PROC.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                _TUNNEL_PROC.kill()
+        _TUNNEL_PROC = None
+        _TUNNEL_URL = ""
+    return {"running": False, "url": ""}
 
 
 @app.post("/api/portability/cloudflare")
@@ -679,6 +1690,8 @@ if FRONTEND_DIST_DIR.exists():
 
     @app.get("/{full_path:path}")
     def serve_spa(full_path: str) -> FileResponse:
+        if full_path == "api" or full_path.startswith("api/") or full_path == "ws" or full_path.startswith("ws/"):
+            raise HTTPException(status_code=404, detail="API endpoint not found")
         candidate = FRONTEND_DIST_DIR / full_path
         if full_path and candidate.exists() and candidate.is_file():
             return FileResponse(str(candidate))
