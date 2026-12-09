@@ -44,6 +44,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--no-resume", action="store_true", help="ignore existing checkpoints and start fresh")
     ap.add_argument("--allow-download", action="store_true", help="allow Hub downloads (default: local cache only)")
+    ap.add_argument("--smoke-longest", type=int, default=0, help="train only on the N longest rows (VRAM smoke test)")
     ap.add_argument("--dry-run", action="store_true", help="validate data + tokenization + config; no GPU, no weights")
     return ap.parse_args()
 
@@ -110,7 +111,8 @@ def build_config(a: argparse.Namespace):
     from trl import SFTConfig
     return SFTConfig(
         output_dir=a.output_dir, num_train_epochs=a.epochs, learning_rate=a.lr, lr_scheduler_type="cosine",
-        warmup_steps=0.1,  # float < 1 = ratio of total steps (transformers 5 replaced warmup_ratio) per_device_train_batch_size=a.batch_size, gradient_accumulation_steps=a.grad_accum,
+        warmup_steps=0.1,  # float < 1 = ratio of total steps (transformers 5 replaced warmup_ratio)
+        per_device_train_batch_size=a.batch_size, gradient_accumulation_steps=a.grad_accum,
         max_length=a.max_seq_length, completion_only_loss=True, save_strategy="epoch", save_total_limit=None,
         logging_steps=1, bf16=not a.dry_run, optim="paged_adamw_8bit", gradient_checkpointing=True,
         gradient_checkpointing_kwargs={"use_reentrant": False}, report_to="none", seed=a.seed,
@@ -145,6 +147,21 @@ def train(a: argparse.Namespace, rows: list[dict]) -> None:
     peft_cfg = LoraConfig(r=a.lora_r, lora_alpha=a.lora_alpha, lora_dropout=a.lora_dropout, target_modules="all-linear",
                           exclude_modules=NON_TEXT_REGEX, task_type="CAUSAL_LM")
 
+    import time
+    torch.cuda.reset_peak_memory_stats()
+    log: list[dict] = []
+
+    class Metrics(TrainerCallback):  # per-step loss / grad norm / step time / peak VRAM
+        t0 = None
+        def on_step_begin(self, args, state, control, **kw):
+            self.t0 = time.time()
+        def on_log(self, args, state, control, logs=None, **kw):
+            if logs and "loss" in logs:
+                row = {"step": state.global_step, "epoch": round(state.epoch or 0, 2), "loss": logs["loss"],
+                       "grad_norm": logs.get("grad_norm"), "step_s": round(time.time() - (self.t0 or time.time()), 1),
+                       "peak_alloc_gb": round(torch.cuda.max_memory_allocated() / 2**30, 2)}
+                log.append(row); print("METRIC", json.dumps(row), flush=True)
+
     class EpochAdapters(TrainerCallback):  # epoch_1 / epoch_2 / epoch_3: adapter-only dirs for the re-screen
         def on_epoch_end(self, args, state, control, model=None, **kw):
             d = out / f"epoch_{int(round(state.epoch))}"
@@ -153,16 +170,25 @@ def train(a: argparse.Namespace, rows: list[dict]) -> None:
 
     trainer = SFTTrainer(model=model, args=build_config(a), train_dataset=Dataset.from_list(
         [dict(zip(("prompt", "completion"), render(tok, r))) for r in rows]),
-        processing_class=tok, peft_config=peft_cfg, callbacks=[EpochAdapters()])
+        processing_class=tok, peft_config=peft_cfg, callbacks=[Metrics(), EpochAdapters()])
     trainer.model.print_trainable_parameters()
     last = None if a.no_resume else get_last_checkpoint(str(out))
     print(f"resuming from {last}" if last else "starting fresh", flush=True)
+    t0 = time.time()
     trainer.train(resume_from_checkpoint=last)
+    summ = {"wall_s": round(time.time() - t0, 1), "peak_alloc_gb": round(torch.cuda.max_memory_allocated() / 2**30, 2),
+            "peak_reserved_gb": round(torch.cuda.max_memory_reserved() / 2**30, 2), "log": log}
+    (out / "train_metrics.json").write_text(json.dumps(summ, indent=1))
+    print("METRICS_JSON:", json.dumps({k: v for k, v in summ.items() if k != "log"}), flush=True)
 
 
 def main() -> int:
     a = parse_args()
     rows = load_rows(a.data)
+    if a.smoke_longest:
+        tk = __import__("transformers").AutoTokenizer.from_pretrained(a.model, local_files_only=True)
+        rows = sorted(rows, key=lambda r: -sum(len(tk(t)["input_ids"]) for t in render(tk, r)))[:a.smoke_longest]
+        print("smoke rows:", [r["task"] for r in rows], flush=True)
     if a.dry_run:
         os.environ["CUDA_VISIBLE_DEVICES"] = ""; os.environ["HIP_VISIBLE_DEVICES"] = ""  # never touch the GPU
         return dry_run(a, rows)
