@@ -440,48 +440,160 @@ def _log_approval(kind, summary, outcome):
         pass  # best effort
 
 
-def ask_approval(text, timeout=600, kind="approve"):
-    """Desktop yes/no dialog. Returns 0 approved, 1 denied, 3 timeout/no display."""
-    summary = clip(text, 200)
-    _log_approval(kind, summary, "requested")
+def _kdialog_cmd(text):
     kd = shutil.which("kdialog")
     if not kd:
-        print("approval unavailable: kdialog not found (treated as not approved)")
-        _log_approval(kind, summary, "timeout")
-        return 3
+        return None
+    return [kd, "--title", "Jivvy Lab \u2014 approval needed", "--yesno", text,
+            "--yes-label", "Approve", "--no-label", "Deny"]
+
+
+def _notify(text):
     if shutil.which("notify-send"):
         try:
             subprocess.run(["notify-send", "-u", "critical", "Jivvy Lab - approval needed", text[:500]],
                            timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:
             pass
+
+
+def _stop(proc):
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def _ask_kdialog_only(text, timeout, kind, summary):
+    """Old behaviour, used when the lab API is unreachable."""
+    cmd = _kdialog_cmd(text)
+    if not cmd:
+        print("approval unavailable: kdialog not found (treated as not approved)")
+        return 3
+    _notify(text)
     try:
-        proc = subprocess.Popen([kd, "--title", "Jivvy Lab \u2014 approval needed", "--yesno", text,
-                                 "--yes-label", "Approve", "--no-label", "Deny"],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError:
         print("approval unavailable: could not start dialog (treated as not approved)")
-        _log_approval(kind, summary, "timeout")
         return 3
     try:
         rc = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
+        _stop(proc)
         print(f"approval timed out after {timeout}s (not approved)")
-        _log_approval(kind, summary, "timeout")
         return 3
     if rc == 0:
         print("approved")
-        _log_approval(kind, summary, "approved")
         return 0
     if rc == 1:
         print("denied")
-        _log_approval(kind, summary, "denied")
         return 1
     print(f"approval unavailable: dialog failed (exit {rc}; treated as not approved)")
-    _log_approval(kind, summary, "timeout")
     return 3
+
+
+def _result(status, via):
+    if status == "approved":
+        print(f"approved via {via}")
+        return 0
+    if status == "denied":
+        print(f"denied via {via}")
+        return 1
+    print("approval expired (not approved)")
+    return 3
+
+
+def ask_approval(text, timeout=600, kind="approve", detail="", command=""):
+    """Approve from the desktop dialog OR the web app. Returns 0 approved, 1 denied, 3 timeout/no answer."""
+    summary = clip(text, 200)
+    timeout = max(30, min(int(timeout), 3600))
+    try:
+        row = api("POST", "/api/approvals", {"kind": kind, "summary": summary, "detail": text[:4000] if not detail else detail,
+                                              "command": command, "timeout_s": timeout})
+        aid = row["id"]
+    except (LabError, KeyError):
+        return _ask_kdialog_only(text, timeout, kind, summary)
+    _notify(text)
+    cmd = _kdialog_cmd(text)
+    proc = None
+    if cmd:
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            proc = None
+    deadline = time.time() + timeout
+    try:
+        while time.time() < deadline + 2:
+            if proc is not None:
+                rc = proc.poll()
+                if rc is not None:
+                    proc = None
+                    if rc in (0, 1):
+                        try:
+                            r = api("POST", f"/api/approvals/{aid}/decide",
+                                    {"decision": "approve" if rc == 0 else "deny", "via": "desktop"})
+                            return _result(r["status"], "desktop")
+                        except LabError:
+                            r = api("GET", f"/api/approvals/{aid}")  # app probably decided first
+                            if r["status"] != "pending":
+                                return _result(r["status"], r.get("decided_via") or "app")
+                    # dialog failed/crashed (no display): keep waiting for the app
+            try:
+                r = api("GET", f"/api/approvals/{aid}")
+            except LabError:
+                r = None
+            if r and r["status"] != "pending":
+                return _result(r["status"], r.get("decided_via") or "app")
+            time.sleep(1)
+    finally:
+        _stop(proc)
+    print(f"approval timed out after {timeout}s (not approved)")
+    return 3
+
+
+def cmd_approvals(a):
+    sub = getattr(a, "sub", None) or "list"
+    if sub == "deny":
+        r = api("POST", f"/api/approvals/{a.id}/decide", {"decision": "deny", "via": "desktop"})
+        print(f"#{r['id']} {r['status']}")
+        return 0
+    if sub == "set-pin":
+        return _set_pin()
+    d = api("GET", "/api/approvals", params={"status": "pending"})
+    def t(d):
+        if not d:
+            print("no pending approvals")
+        for r in d:
+            print(f"#{r['id']} [{r['kind']}] {clip(r['summary'], 90)} ({r['seconds_left']}s left)")
+    emit(a, d, t)
+
+
+def _set_pin():
+    import getpass
+    if not sys.stdin.isatty():
+        print("labctl: approvals set-pin must be run by the user in a terminal", file=sys.stderr)
+        return 2
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from backend.app.db import init_db
+    from backend.app.services import approvals as svc
+    init_db()
+    if svc.pin_state()["pin_set"]:
+        if not svc.verify_pin(getpass.getpass("Current PIN: ")):
+            print("labctl: wrong current PIN", file=sys.stderr)
+            return 1
+    p1 = getpass.getpass("New PIN (4-12 digits): ")
+    if not (p1.isdigit() and 4 <= len(p1) <= 12):
+        print("labctl: PIN must be 4-12 digits", file=sys.stderr)
+        return 1
+    if getpass.getpass("Repeat new PIN: ") != p1:
+        print("labctl: PINs do not match", file=sys.stderr)
+        return 1
+    svc.set_pin(p1)
+    print("approval PIN saved")
+    return 0
 
 
 def cmd_approve(a):
@@ -670,6 +782,13 @@ def build_parser():
     x = add("approve", "ask the user to approve an action via desktop dialog (exit 0 yes, 1 deny, 3 no answer)",
             'labctl approve "Delete ~/old-data (12 GB) to free disk" --timeout 600')
     x.add_argument("text"); x.add_argument("--timeout", type=int, default=600); x.set_defaults(fn=cmd_approve)
+    x = add("approvals", "list pending approvals, deny one, or set the web-app PIN (laptop terminal only)",
+            "labctl approvals | labctl approvals deny 5 | labctl approvals set-pin")
+    xs = x.add_subparsers(dest="sub")
+    add("list", "pending approvals", "labctl approvals list", xs)
+    y = add("deny", "deny a pending approval", "labctl approvals deny 5", xs); y.add_argument("id", type=int)
+    add("set-pin", "set/change the PIN used to approve from the web app (interactive terminal only)", "labctl approvals set-pin", xs)
+    x.set_defaults(fn=cmd_approvals)
     x = add("sudo", "run a command as root; the user types the password in a desktop prompt",
             'labctl sudo --reason "install nvidia driver" -- apt install -y foo')
     x.add_argument("--reason", required=True); x.add_argument("command", nargs=argparse.REMAINDER)

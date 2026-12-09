@@ -11,6 +11,7 @@ import {
 import { useEffect, useState } from 'react';
 import { api } from './api';
 import { AgentBrainView } from './components/AgentBrainView';
+import { ApprovalsBar } from './components/ApprovalsBar';
 import { AgentsView } from './components/AgentsView';
 import { ChatView } from './components/ChatView';
 import { DashboardView } from './components/DashboardView';
@@ -118,6 +119,8 @@ export default function App() {
           ))}
         </nav>
       </header>
+
+      <ApprovalsBar />
 
       <main className={tab === 'chat' ? 'mx-auto max-w-[1600px] p-2 sm:p-3' : 'mx-auto max-w-6xl p-4'}>
         {tab === 'dashboard' && <DashboardView telemetry={telemetry} wsConnected={wsConnected} />}

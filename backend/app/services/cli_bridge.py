@@ -215,6 +215,8 @@ def build_builder_context(plan_text: str) -> str:
         "never ask for or handle passwords in chat.\n"
         "- Anything that spends money, deletes user data outside the repo, or changes system config: run "
         "`labctl approve \"what + why\"` first (exit 0 = approved, 1 = denied, 3 = no answer) and respect a deny.\n"
+        "- Approvals can also be answered from the web app (with a PIN) when the user is away. Never call the "
+        "approvals decide endpoint yourself and never set or ask for the approval PIN.\n"
         "- Colab (free GPU for jobs that fail `labctl mem preflight` locally): always use `labctl colab ...`, never "
         "the raw `colab`. Read `labctl colab skill` once for usage. Prefer `colab run` (ephemeral) over `new`, and "
         "always `labctl colab stop -s NAME` (or `--all`) when done. Paid GPU/TPU starts ask the user for approval."

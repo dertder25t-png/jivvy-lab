@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import FRONTEND_DIST_DIR
 from .db import init_db
-from .routes import agents, chat, experiments, limits, system
+from .routes import agents, approvals, chat, experiments, limits, system
 from .routes.chat import (
     CHAT_JOBS,
     CHAT_JOBS_LOCK,
@@ -105,6 +105,7 @@ app.include_router(experiments.router)
 app.include_router(agents.router)
 app.include_router(chat.router)
 app.include_router(limits.router)
+app.include_router(approvals.router)
 
 if FRONTEND_DIST_DIR.exists():
     assets_dir = FRONTEND_DIST_DIR / "assets"
