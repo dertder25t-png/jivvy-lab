@@ -5,13 +5,14 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import FRONTEND_DIST_DIR
 from .db import init_db
-from .routes import agents, approvals, chat, experiments, limits, system
+from .security import SecurityMiddleware, security_status
+from .routes import budgets as budgets_routes
+from .routes import agents, approvals, chat, experiments, limits, notify, system
 from .routes.chat import (
     CHAT_JOBS,
     CHAT_JOBS_LOCK,
@@ -93,12 +94,14 @@ app = FastAPI(
     lifespan=lifespan,
     telemetry={"tracing": False, "logs": False, "metering": False},
 )
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# No CORS: same-origin only (vite dev server proxies /api and /ws). Host/Origin/Access-JWT checks live here.
+app.add_middleware(SecurityMiddleware)
+
+
+@app.get("/api/security/status")
+def api_security_status() -> dict:
+    return security_status()
+
 
 app.include_router(system.router)
 app.include_router(experiments.router)
@@ -106,6 +109,8 @@ app.include_router(agents.router)
 app.include_router(chat.router)
 app.include_router(limits.router)
 app.include_router(approvals.router)
+app.include_router(budgets_routes.router)
+app.include_router(notify.router)
 
 if FRONTEND_DIST_DIR.exists():
     assets_dir = FRONTEND_DIST_DIR / "assets"

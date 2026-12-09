@@ -1,4 +1,4 @@
-import { Copy, Download, ExternalLink, FileSpreadsheet, FileText, Globe, Package, Play, ShieldAlert, Sliders, Square, Upload } from 'lucide-react';
+import { Bell, Copy, Download, ExternalLink, FileSpreadsheet, FileText, Globe, Package, ShieldAlert, ShieldCheck, Sliders, Square, Upload } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api, downloadFile } from '../api';
 import type { WatchdogEvent } from '../types';
@@ -10,6 +10,12 @@ interface CloudflareState {
   install_command: string;
   quick_tunnel_running: boolean;
   quick_tunnel_url: string;
+}
+
+interface NtfyState { server: string; topic: string; enabled: boolean; app_url: string; subscribe_url: string }
+interface SecurityState {
+  remote_access_configured: boolean; hostname: string; team_domain: string;
+  allowed_emails: string[]; quick_tunnel_disabled: boolean; cors: string;
 }
 
 export function SystemView() {
@@ -24,6 +30,10 @@ export function SystemView() {
   const [tunnelUrl, setTunnelUrl] = useState('');
   const [tunnelBusy, setTunnelBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
+  const [ntfy, setNtfy] = useState<NtfyState | null>(null);
+  const [ntfyAppUrl, setNtfyAppUrl] = useState('');
+  const [ntfyMsg, setNtfyMsg] = useState('');
+  const [sec, setSec] = useState<SecurityState | null>(null);
   const [liveStats, setLiveStats] = useState<{
     cpuPct: number;
     ramPct: number;
@@ -51,6 +61,7 @@ export function SystemView() {
 
   useEffect(() => {
     load();
+    loadNtfy();
     const es = new EventSource('/api/telemetry/sse?interval_ms=400');
     es.addEventListener('telemetry', (ev) => {
       try {
@@ -135,6 +146,48 @@ export function SystemView() {
     }
   }
 
+  async function loadNtfy() {
+    try {
+      const n = await api<NtfyState>('/api/notify/settings');
+      setNtfy(n);
+      setNtfyAppUrl(n.app_url || '');
+    } catch (e) {
+      setNtfyMsg(e instanceof Error ? e.message : String(e));
+    }
+    try {
+      setSec(await api<SecurityState>('/api/security/status'));
+    } catch {
+      setSec(null);
+    }
+  }
+
+  async function ntfyPost(body: Record<string, unknown>) {
+    try {
+      const n = await api<NtfyState>('/api/notify/settings', { method: 'POST', body: JSON.stringify(body) });
+      setNtfy(n);
+      setNtfyAppUrl(n.app_url || '');
+      return true;
+    } catch (e) {
+      setNtfyMsg(e instanceof Error ? e.message : String(e));
+      return false;
+    }
+  }
+
+  async function ntfyTest() {
+    setNtfyMsg('Sending...');
+    try {
+      const r = await api<{ sent: boolean }>('/api/notify/test', { method: 'POST' });
+      setNtfyMsg(r.sent ? 'Test alert sent. Check your phone.' : 'Not sent (is it enabled and is the phone subscribed?).');
+    } catch (e) {
+      setNtfyMsg(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function ntfyNewTopic() {
+    if (!window.confirm('Create a new secret topic? Your phone must re-subscribe to the new topic.')) return;
+    if (await ntfyPost({ regenerate_topic: true })) setNtfyMsg('New topic created. Re-subscribe on your phone.');
+  }
+
   function copyText(text: string, label: string) {
     navigator.clipboard?.writeText(text);
     setStatusMsg(`Copied ${label}`);
@@ -217,6 +270,99 @@ export function SystemView() {
         )}
       </div>
 
+      <div className="grid gap-3 md:grid-cols-2">
+        <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
+          <h3 className="flex items-center gap-2 text-sm font-medium text-zinc-200">
+            <Bell className="h-4 w-4 text-amber-400" /> Phone alerts (ntfy)
+          </h3>
+          {ntfy ? (
+            <ol className="list-decimal list-inside space-y-2 text-xs text-zinc-400">
+              <li>
+                Install the ntfy app:{' '}
+                <a href="https://ntfy.sh/app" target="_blank" rel="noreferrer" className="text-sky-400 underline">ntfy.sh/app</a>
+              </li>
+              <li>
+                Subscribe to this topic:
+                <div className="mt-1 break-all rounded bg-zinc-950 p-2 font-mono text-[11px] text-zinc-300">{ntfy.subscribe_url}</div>
+                <div className="mt-1 flex flex-wrap gap-2">
+                  <button onClick={() => copyText(ntfy.subscribe_url, 'subscribe link')} className="flex items-center gap-1 rounded bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700">
+                    <Copy className="h-3 w-3" /> Copy
+                  </button>
+                  <a href={ntfy.subscribe_url} target="_blank" rel="noreferrer" className="flex items-center gap-1 rounded bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700">
+                    <ExternalLink className="h-3 w-3" /> Open link
+                  </a>
+                </div>
+              </li>
+              <li>
+                <label className="inline-flex items-center gap-2 text-zinc-200">
+                  <input type="checkbox" checked={ntfy.enabled} onChange={(e) => ntfyPost({ enabled: e.target.checked })} />
+                  Enabled
+                </label>
+              </li>
+              <li>
+                <button onClick={ntfyTest} className="rounded bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-500">
+                  Send test alert
+                </button>
+                {ntfyMsg && <span className="ml-2 text-zinc-300">{ntfyMsg}</span>}
+              </li>
+            </ol>
+          ) : (
+            <p className="text-xs text-zinc-500">{ntfyMsg || 'Loading...'}</p>
+          )}
+          {ntfy && (
+            <div className="space-y-2">
+              <label className="block space-y-0.5 text-xs text-zinc-300">
+                App link (tapping an alert opens this)
+                <div className="flex gap-2">
+                  <input
+                    value={ntfyAppUrl}
+                    onChange={(e) => setNtfyAppUrl(e.target.value)}
+                    placeholder="https://ai-dev.jivvy.org"
+                    className="min-w-0 flex-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200"
+                  />
+                  <button onClick={() => ntfyPost({ app_url: ntfyAppUrl })} className="rounded bg-zinc-800 px-3 py-1 text-xs text-zinc-200 hover:bg-zinc-700">Save</button>
+                </div>
+              </label>
+              <button onClick={ntfyNewTopic} className="rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-200 hover:border-zinc-600">
+                New secret topic
+              </button>
+            </div>
+          )}
+          <p className="text-[10px] text-zinc-500">
+            Alerts go through ntfy.sh, so they only say that something needs attention, never commands or details. Treat the topic like a password.
+          </p>
+        </div>
+
+        <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
+          <h3 className="flex items-center gap-2 text-sm font-medium text-zinc-200">
+            <ShieldCheck className="h-4 w-4 text-emerald-400" /> Remote access security
+          </h3>
+          {sec ? (
+            <div className="space-y-2 text-xs">
+              {sec.remote_access_configured ? (
+                <div className="rounded border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-emerald-300">
+                  Protected by Cloudflare Access
+                  <div className="break-all font-mono text-[11px] text-emerald-200/80">{sec.hostname}</div>
+                  {sec.allowed_emails.length > 0 && (
+                    <div className="break-all text-[11px] text-emerald-200/80">Allowed: {sec.allowed_emails.join(', ')}</div>
+                  )}
+                </div>
+              ) : (
+                <div className="rounded border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-rose-300">
+                  Remote access locked (not configured)
+                </div>
+              )}
+              <div className={sec.quick_tunnel_disabled ? 'text-emerald-400' : 'text-amber-300'}>
+                Quick tunnel: {sec.quick_tunnel_disabled ? 'disabled' : 'enabled'}
+              </div>
+              <div className="text-zinc-400">Only this app can call the lab (cross-site requests blocked)</div>
+            </div>
+          ) : (
+            <p className="text-xs text-zinc-500">Status unavailable.</p>
+          )}
+        </div>
+      </div>
+
       {/* Mobile PWA + Cloudflare Tunnel & Portability */}
       <div className="grid gap-3 md:grid-cols-2">
         <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
@@ -237,23 +383,29 @@ export function SystemView() {
           <div className="rounded border border-zinc-800 bg-zinc-950/60 p-3 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <div className="text-xs font-medium text-zinc-200">Option A: Instant Quick Tunnel (no domain needed)</div>
+                <div className="text-xs font-medium text-zinc-200">Option A: Quick Tunnel (disabled)</div>
                 <div className="text-[11px] text-zinc-500">
-                  Creates a temporary public HTTPS URL for your phone or another computer.
+                  Quick tunnels are disabled because they had no login. Use your protected hostname instead
+                  {(sec?.hostname || cfHostname) && (
+                    <>
+                      :{' '}
+                      <a href={`https://${sec?.hostname || cfHostname}`} target="_blank" rel="noreferrer" className="text-sky-400 underline">
+                        {sec?.hostname || cfHostname}
+                      </a>
+                    </>
+                  )}
+                  .
                 </div>
               </div>
-              <button
-                onClick={toggleQuickTunnel}
-                disabled={tunnelBusy || !cfInstalled}
-                className={`flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
-                  tunnelRunning
-                    ? 'bg-rose-600 text-white hover:bg-rose-500'
-                    : 'bg-emerald-600 text-white hover:bg-emerald-500'
-                }`}
-              >
-                {tunnelRunning ? <Square className="h-3 w-3" /> : <Play className="h-3 w-3" />}
-                {tunnelBusy ? 'Working...' : tunnelRunning ? 'Stop Tunnel' : 'Start Quick Tunnel'}
-              </button>
+              {tunnelRunning && (
+                <button
+                  onClick={toggleQuickTunnel}
+                  disabled={tunnelBusy}
+                  className="flex items-center gap-1.5 rounded bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50"
+                >
+                  <Square className="h-3 w-3" /> {tunnelBusy ? 'Working...' : 'Stop Tunnel'}
+                </button>
+              )}
             </div>
             {tunnelUrl && (
               <div className="flex items-center justify-between gap-2 rounded border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs">

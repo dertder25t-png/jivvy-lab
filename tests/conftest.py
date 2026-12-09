@@ -12,6 +12,20 @@ os.environ["JIVVY_HIDDEN_EVALS_DIR"] = str(_TEST_STATE_DIR / "hidden_evals")
 
 import pytest
 
+# The app's SecurityMiddleware treats non-loopback clients / unknown Hosts as remote (locked).
+# Make test clients look like a local browser/labctl by default.
+from starlette.testclient import TestClient as _TC
+
+_orig_tc_init = _TC.__init__
+
+
+def _local_tc_init(self, app, base_url="http://127.0.0.1:8420", *a, **kw):
+    kw.setdefault("client", ("127.0.0.1", 50000))
+    _orig_tc_init(self, app, base_url, *a, **kw)
+
+
+_TC.__init__ = _local_tc_init
+
 
 @pytest.fixture(autouse=True)
 def _reset_shared_lab_state():

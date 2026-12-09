@@ -31,6 +31,9 @@ MemorySwapMax=256M
 OOMPolicy=continue
 # sudo/approval requests from agents pop up on the desktop (KDE password dialog).
 Environment=SUDO_ASKPASS=/usr/bin/ksshaskpass
+# Remote access: only requests carrying a valid Cloudflare Access login for these emails get in.
+# Environment=JIVVY_CF_TEAM=<team> JIVVY_CF_AUD=<access-app-aud>
+# Environment=JIVVY_PUBLIC_HOST=<public-hostname> JIVVY_ALLOWED_EMAILS=<you@example.com>
 # Tunables (all optional), e.g.:
 # Environment=JIVVY_STALL_S=1800 JIVVY_DISK_WARN_GB=10 JIVVY_DISK_CRIT_GB=3
 

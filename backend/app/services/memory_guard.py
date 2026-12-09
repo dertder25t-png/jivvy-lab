@@ -279,6 +279,14 @@ def _after_kill(victim: dict[str, Any], avail_gb: float, reason: str) -> None:
     except Exception:
         _log.exception("memguard: recording kill event failed")
     try:
+        from .notify import push
+
+        push(title="Jivvy: memory guard killed a job",
+             message=f"Killed a {victim['rss'] / _GB:.0f} GB process to protect the laptop.",
+             priority="high", dedupe_key="memguard", dedupe_s=600)
+    except Exception:
+        pass
+    try:
         from ..db import db_session
         from .controller import mark_experiment_ended
 

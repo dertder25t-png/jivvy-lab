@@ -124,6 +124,13 @@ def _expire_and_log() -> None:
         expired = _expire_stale(conn)
     for r in expired:
         _log(r["kind"], r["summary"], "timeout", "timeout")
+        try:
+            from .notify import push
+
+            push(title="Jivvy: approval expired", message="An approval request expired",
+                 priority="low", dedupe_key=f"approval-exp-{r['id']}")
+        except Exception:
+            pass
 
 
 def create_approval(kind: str, summary: str, detail: str, command: str, timeout_s: int) -> dict[str, Any]:
@@ -138,6 +145,14 @@ def create_approval(kind: str, summary: str, detail: str, command: str, timeout_
         )
         r = conn.execute("SELECT * FROM approvals WHERE id=?", (cur.lastrowid,)).fetchone()
     _log(r["kind"], r["summary"], "requested", "app")
+    try:
+        from .notify import push
+
+        push(title="Jivvy: approval needed",
+             message=f"{r['kind']}: approval waiting (expires in {max(1, round(timeout_s / 60))} min). Open the app to approve or deny.",
+             priority="high", tags=["warning"], dedupe_key=f"approval-{r['id']}")
+    except Exception:
+        pass
     return _row(r, now)
 
 

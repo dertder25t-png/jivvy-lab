@@ -506,6 +506,9 @@ def _result(status, via):
     return 3
 
 
+LAST_APPROVAL_ID = None  # id of the most recent approval request (proof for gated API calls)
+
+
 def ask_approval(text, timeout=600, kind="approve", detail="", command=""):
     """Approve from the desktop dialog OR the web app. Returns 0 approved, 1 denied, 3 timeout/no answer."""
     summary = clip(text, 200)
@@ -514,6 +517,8 @@ def ask_approval(text, timeout=600, kind="approve", detail="", command=""):
         row = api("POST", "/api/approvals", {"kind": kind, "summary": summary, "detail": text[:4000] if not detail else detail,
                                               "command": command, "timeout_s": timeout})
         aid = row["id"]
+        global LAST_APPROVAL_ID
+        LAST_APPROVAL_ID = aid
     except (LabError, KeyError):
         return _ask_kdialog_only(text, timeout, kind, summary)
     _notify(text)
@@ -633,10 +638,48 @@ def cmd_sudo(a):
 
 
 def _colab_bin():
+    env = os.environ.get("JIVVY_COLAB_BIN")
+    if env:
+        return env if os.path.exists(env) else shutil.which(env)
     home = os.path.expanduser("~/.local/bin/colab")
     if os.path.exists(home):
         return home
     return shutil.which("colab")
+
+
+def _pop_flag(args, name, cast=str):
+    """Remove --name VALUE / --name=VALUE from args; return (value or None, remaining args)."""
+    out, val, i = [], None, 0
+    while i < len(args):
+        x = args[i]
+        if x == name and i + 1 < len(args):
+            val = args[i + 1]; i += 2; continue
+        if x.startswith(name + "="):
+            val = x.split("=", 1)[1]; i += 1; continue
+        out.append(x); i += 1
+    if val is not None:
+        try:
+            val = cast(val)
+        except ValueError:
+            raise LabError(f"{name} needs a valid value, got {val!r}")
+    return val, out
+
+
+def _session_name(args):
+    for i, x in enumerate(args):
+        if x in ("-s", "--session") and i + 1 < len(args):
+            return args[i + 1]
+        if x.startswith("--session="):
+            return x.split("=", 1)[1]
+    return ""
+
+
+def _colab_stop_quiet(binp, name):
+    try:
+        subprocess.run([binp, "stop"] + (["-s", name] if name else ["--all"]), timeout=60,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
 
 
 def cmd_colab(a):
@@ -647,6 +690,27 @@ def cmd_colab(a):
     if not binp:
         raise LabError("colab CLI not found (~/.local/bin/colab)")
     sub = next((x for x in args if not x.startswith("-")), "")
+    if sub == "stop":
+        rc = subprocess.call([binp] + args)
+        try:
+            api("POST", "/api/budgets/colab/stop", {"session": _session_name(args), "all": "--all" in args})
+        except LabError:
+            pass
+        return rc
+    purpose = max_h = est = None
+    if sub in ("new", "run"):
+        purpose, args = _pop_flag(args, "--purpose")
+        max_h, args = _pop_flag(args, "--max-hours", float)
+        est, args = _pop_flag(args, "--est-cu", float)
+        if not purpose or len(purpose.strip()) < 20 or max_h is None or est is None:
+            raise LabError(f"colab {sub} needs --purpose \"<what + expected result>\" (>=20 chars), --max-hours H and "
+                           "--est-cu N (estimated compute units). Check `labctl budget` first; pick the smallest config.")
+        name = _session_name(args)
+        try:
+            api("POST", "/api/budgets/colab/start", {"purpose": purpose, "max_hours": max_h, "est_cu": est,
+                                                    "session": name if sub == "new" else "", "dry_run": True})
+        except LabError as e:
+            raise LabError(f"refused: {e}")
     paid = any(x in ("--gpu", "--tpu", "--high-mem") or x.startswith(("--gpu=", "--tpu=")) for x in args)
     if sub in ("new", "run") and paid:
         try:
@@ -654,15 +718,79 @@ def cmd_colab(a):
             bal = (u.stdout or u.stderr or "").strip()[:400] or "unknown"
         except Exception as e:
             bal = f"unavailable ({type(e).__name__})"
-        text = ("Start a paid Colab runtime?\n\n" + "colab " + " ".join(args) + "\n\nBalance: " + bal +
-                "\nRemember to stop it: labctl colab stop -s NAME")
+        text = ("Start a paid Colab runtime?\n\n" + "colab " + " ".join(args) + f"\n\nPurpose: {purpose}\nMax {max_h:g} h, est {est:g} CU"
+                "\n\nBalance: " + bal + "\nRemember to stop it: labctl colab stop -s NAME")
         if ask_approval(text, 600, kind="colab") != 0:
             print("colab not started (not approved)")
             return 1
+    if sub in ("new", "run"):
+        api("POST", "/api/budgets/colab/start", {"purpose": purpose, "max_hours": max_h, "est_cu": est,
+                                                "session": _session_name(args) if sub == "new" else ""})
     try:
+        if sub == "run":
+            try:
+                return subprocess.run([binp] + args, timeout=max_h * 3600).returncode
+            except subprocess.TimeoutExpired:
+                _colab_stop_quiet(binp, _session_name(args))
+                print(f"colab run stopped: exceeded --max-hours {max_h:g}", file=sys.stderr)
+                return 124
         return subprocess.call([binp] + args)
     except KeyboardInterrupt:
         return 130
+
+
+def _budget_line(t):
+    print(f"colab CU today: {t['colab_cu_used']:g}/{t['colab_cu_cap']:g}   agent turns today: "
+          f"{t['agent_turns_used']}/{t['agent_turns_cap']:g}   boosts today: {len(t['boosts'])}")
+    c = t.get("colab") or {}
+    if c.get("balance") is not None:
+        print(f"colab balance: {c['balance']:g} CU, rate {c.get('rate_per_h') or 0:g}/h, active {c.get('active')}")
+
+
+def cmd_budget(a):
+    sub = getattr(a, "sub", None) or "show"
+    if sub == "set":
+        if not a.reason.strip():
+            raise LabError("--reason is required")
+        body = {"reason": a.reason}
+        for f in ("colab_cu_per_day", "colab_max_session_h", "colab_cycle_cu", "colab_cycle_reset_day",
+                  "auto_agent_turns_per_day", "untracked_job_max_h", "boost_pct"):
+            v = getattr(a, f)
+            if v is not None:
+                body[f] = None if (isinstance(v, str) and v.lower() == "null") else v
+        d = api("POST", "/api/budgets", body)
+        emit(a, d, lambda d: (print("settings:", json.dumps(d["settings"])), _budget_line(d["today"])))
+        return 0
+    if sub == "boost":
+        body = {"kind": a.kind, "evidence": a.evidence, "ref": a.ref}
+        try:
+            d = api("POST", "/api/budgets/boost", body)
+        except LabError as e:
+            if "needs_approval': True" not in str(e):
+                raise
+            text = (f"AI wants a SECOND {a.kind} budget boost today.\nRef: {a.ref}\nEvidence: {a.evidence[:600]}")
+            if ask_approval(text, 600, kind="budget_boost") != 0:
+                print("boost not granted")
+                return 1
+            body["approval_id"] = LAST_APPROVAL_ID
+            d = api("POST", "/api/budgets/boost", body)
+        emit(a, d, lambda d: print(f"boosted {d['kind']} +{d['pct']:g}% -> cap today {d['cap']:g}"))
+        return 0
+    d = api("GET", "/api/budgets")
+    def t(d):
+        print("settings:", json.dumps(d["settings"]))
+        print("hard bounds:", json.dumps(d["bounds"]))
+        _budget_line(d["today"])
+        for r in d["ledger"][:8]:
+            print(f"  {r['created_at'][:16]} {r['kind']:<10} {r['amount']:g} {clip(r['purpose'], 70)}")
+    emit(a, d, t)
+    return 0
+
+
+def _numnull(cast):
+    def f(v):
+        return "null" if str(v).lower() == "null" else cast(v)
+    return f
 
 
 # ---------- parser ----------
@@ -793,7 +921,20 @@ def build_parser():
             'labctl sudo --reason "install nvidia driver" -- apt install -y foo')
     x.add_argument("--reason", required=True); x.add_argument("command", nargs=argparse.REMAINDER)
     x.set_defaults(fn=cmd_sudo)
-    x = add("colab", "run the google-colab-cli (paid GPU/TPU starts need user approval)", "labctl colab run --gpu T4 train.py")
+    x = add("budget", "show/change compute budgets, or boost one with evidence",
+            'labctl budget | labctl budget set --colab-cu-per-day 20 --reason "..." | labctl budget boost colab --evidence "exp#12 val_loss falling 0.3/epoch ..." --ref exp#12')
+    xs = x.add_subparsers(dest="sub")
+    add("show", "show budgets", "labctl budget", xs)
+    y = add("set", "change budget settings (hard-bounded)", 'labctl budget set --colab-cu-per-day 20 --reason "why"', xs)
+    for f in ("colab_cu_per_day", "colab_max_session_h", "colab_cycle_cu", "auto_agent_turns_per_day", "untracked_job_max_h", "boost_pct"):
+        y.add_argument("--" + f.replace("_", "-"), dest=f, type=_numnull(float if f != "auto_agent_turns_per_day" else int))
+    y.add_argument("--colab-cycle-reset-day", dest="colab_cycle_reset_day", type=_numnull(int))
+    y.add_argument("--reason", required=True)
+    y = add("boost", "raise today's cap (+boost_pct); once/day/kind, second needs approval", 'labctl budget boost agent --evidence "..." --ref exp#3', xs)
+    y.add_argument("kind", choices=["colab", "agent"]); y.add_argument("--evidence", required=True); y.add_argument("--ref", default="")
+    x.set_defaults(fn=cmd_budget)
+    x = add("colab", "run the google-colab-cli (new/run need --purpose --max-hours --est-cu; paid GPU/TPU starts need approval)",
+            'labctl colab run --gpu T4 --purpose "smoke test LoRA on 1k rows; expect loss<2" --max-hours 1 --est-cu 2 train.py')
     x.add_argument("args", nargs=argparse.REMAINDER); x.set_defaults(fn=cmd_colab)
     return p
 

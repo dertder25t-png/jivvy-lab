@@ -66,6 +66,8 @@ def test_memory_pressure(monkeypatch):
 
     vm = namedtuple("vm", "percent available")
     monkeypatch.setattr(psutil, "virtual_memory", lambda: vm(97.0, 5 * 1024**3))
+    from backend.app.services import memory_guard  # the active guard alerts instead when it runs
+    monkeypatch.setattr(memory_guard, "is_running", lambda: False)
     assert watchdog.check_memory_pressure() == "ram critical"
     assert _events("ram_critical")
 

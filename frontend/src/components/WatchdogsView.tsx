@@ -67,7 +67,7 @@ export function worstStatus(guards: Array<{ status: GuardStatus }>): GuardStatus
   return guards.reduce<GuardStatus>((w, g) => ((STATUS_RANK[g.status] ?? 2) > STATUS_RANK[w] ? g.status : w), 'ok');
 }
 
-function Section({ title, icon, compact, children }: { title: string; icon?: React.ReactNode; compact: boolean; children: React.ReactNode }) {
+function Section({ title, icon, compact, open, children }: { title: string; icon?: React.ReactNode; compact: boolean; open?: boolean; children: React.ReactNode }) {
   if (!compact) {
     return (
       <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
@@ -77,7 +77,7 @@ function Section({ title, icon, compact, children }: { title: string; icon?: Rea
     );
   }
   return (
-    <details className="group rounded-lg border border-zinc-800 bg-zinc-900/60">
+    <details open={open} className="group rounded-lg border border-zinc-800 bg-zinc-900/60">
       <summary className="flex cursor-pointer items-center gap-2 px-3 py-2 text-xs font-medium text-zinc-200">
         {icon}{title}
       </summary>
@@ -320,6 +320,216 @@ function SafetyLimits({ limits, onChanged, compact }: { limits: LimitsState; onC
 
 const fmt = (n: number | null | undefined, d = 2) => (n == null ? 'n/a' : n.toFixed(d));
 
+interface BudgetRow { id?: number; kind: string; amount: number; purpose?: string; ref?: string; created_at: string }
+interface BudgetSettings {
+  colab_cu_per_day: number; colab_max_session_h: number; colab_cycle_cu: number | null; colab_cycle_reset_day: number | null;
+  auto_agent_turns_per_day: number; untracked_job_max_h: number; boost_pct: number;
+}
+interface BudgetsData {
+  settings: BudgetSettings;
+  bounds: { colab_cu_per_day: number; colab_max_session_h: number; auto_agent_turns_per_day: number; untracked_job_max_h: number };
+  today: { colab_cu_used: number; colab_cu_cap: number; agent_turns_used: number; agent_turns_cap: number; boosts: BudgetRow[] };
+  colab: { balance: number | null; rate_per_h: number | null; active: number; last_snapshot_at: string | null };
+  ledger: BudgetRow[];
+}
+
+function BudgetBar({ label, used, cap, base, unit }: { label: string; used: number; cap: number; base: number; unit: string }) {
+  const pct = cap > 0 ? (used / cap) * 100 : 100;
+  const color = pct >= 100 ? 'bg-rose-500' : pct >= 80 ? 'bg-amber-500' : 'bg-emerald-500';
+  const boosted = cap > base + 1e-6;
+  return (
+    <div className="space-y-1">
+      <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+        <span className="text-zinc-300">{label}</span>
+        <span className="font-mono text-zinc-400">
+          {used.toFixed(unit ? 1 : 0)} / {cap.toFixed(unit ? 1 : 0)} {unit}
+          {boosted && <span className="ml-1 rounded bg-sky-500/15 px-1 text-[10px] text-sky-300">boosted</span>}
+        </span>
+      </div>
+      <div className="h-2 overflow-hidden rounded bg-zinc-800">
+        <div className={`h-full ${color}`} style={{ width: `${Math.min(100, pct)}%` }} />
+      </div>
+    </div>
+  );
+}
+
+function BudgetsSection({ compact }: { compact: boolean }) {
+  const [d, setD] = useState<BudgetsData | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [form, setForm] = useState<Record<string, string>>({});
+  const [reason, setReason] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  const editing = useRef(false);
+
+  const toForm = (s: BudgetSettings) => ({
+    colab_cu_per_day: String(s.colab_cu_per_day),
+    colab_max_session_h: String(s.colab_max_session_h),
+    auto_agent_turns_per_day: String(s.auto_agent_turns_per_day),
+    untracked_job_max_h: String(s.untracked_job_max_h),
+    colab_cycle_cu: s.colab_cycle_cu == null ? '' : String(s.colab_cycle_cu),
+    colab_cycle_reset_day: s.colab_cycle_reset_day == null ? '' : String(s.colab_cycle_reset_day),
+  });
+
+  const load = useCallback(async () => {
+    if (document.hidden) return;
+    try {
+      const x = await api<BudgetsData>('/api/budgets');
+      setD(x);
+      setErr(null);
+      if (!editing.current) setForm(toForm(x.settings));
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+    const t = window.setInterval(load, 15000);
+    return () => window.clearInterval(t);
+  }, [load]);
+
+  const setF = (k: string, v: string) => {
+    editing.current = true;
+    setForm((f) => ({ ...f, [k]: v }));
+  };
+
+  async function save() {
+    setMsg(null);
+    if (!reason.trim()) { setMsg('error: please give a reason'); return; }
+    const num = (k: string) => Number(form[k]);
+    const nul = (k: string) => (form[k] === '' ? null : Number(form[k]));
+    setSaving(true);
+    try {
+      const x = await api<BudgetsData>('/api/budgets', {
+        method: 'POST',
+        body: JSON.stringify({
+          colab_cu_per_day: num('colab_cu_per_day'),
+          colab_max_session_h: num('colab_max_session_h'),
+          auto_agent_turns_per_day: num('auto_agent_turns_per_day'),
+          untracked_job_max_h: num('untracked_job_max_h'),
+          colab_cycle_cu: nul('colab_cycle_cu'),
+          colab_cycle_reset_day: nul('colab_cycle_reset_day'),
+          reason: reason.trim(),
+        }),
+      });
+      editing.current = false;
+      setD(x);
+      setForm(toForm(x.settings));
+      setReason('');
+      setMsg('Saved.');
+    } catch (e) {
+      setMsg(`error: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const fld = (k: string, label: string, hint: string, max?: number, min = 0, step = 'any') => (
+    <label key={k} className="block space-y-0.5 text-xs">
+      <span className="text-zinc-300">{label}{max != null && <span className="text-zinc-600"> (max {max})</span>}</span>
+      <input
+        type="number" inputMode="decimal" min={min} max={max} step={step}
+        value={form[k] ?? ''} onChange={(e) => setF(k, e.target.value)}
+        className="w-full min-w-0 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200"
+      />
+      <span className="block text-[10px] text-zinc-500">{hint}</span>
+    </label>
+  );
+
+  const hhmm = (iso: string) => {
+    const t = new Date(iso.endsWith('Z') || /[+-]\d\d:?\d\d$/.test(iso) ? iso : iso + 'Z');
+    return isNaN(t.getTime()) ? iso : t.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  };
+
+  return (
+    <Section title="Compute budget" icon={<ShieldCheck className="h-4 w-4 text-emerald-400" />} compact={compact} open>
+      {err && !d && <p className="text-xs text-rose-400">{err}</p>}
+      {d && (
+        <>
+          <BudgetBar label="Colab today" used={d.today.colab_cu_used} cap={d.today.colab_cu_cap} base={d.settings.colab_cu_per_day} unit="CU" />
+          <p className="text-[10px] text-zinc-500">Paid Colab compute units the lab may spend per day. Cap rises when boosted or when your monthly units are about to reset.</p>
+          <BudgetBar label="AI self-started turns today" used={d.today.agent_turns_used} cap={d.today.agent_turns_cap} base={d.settings.auto_agent_turns_per_day} unit="" />
+          <p className="text-[10px] text-zinc-500">How many times the AI may start work on its own (without you sending a message) each day.</p>
+
+          <div className="grid grid-cols-3 gap-2 text-xs">
+            <div className="rounded border border-zinc-800 bg-zinc-950/60 p-2">
+              <div className="text-[10px] text-zinc-500">Colab balance</div>
+              <div className="font-mono text-zinc-200">{d.colab.balance == null ? 'n/a' : d.colab.balance.toFixed(1)}</div>
+            </div>
+            <div className="rounded border border-zinc-800 bg-zinc-950/60 p-2">
+              <div className="text-[10px] text-zinc-500">Burn rate</div>
+              <div className="font-mono text-zinc-200">{d.colab.rate_per_h == null ? 'n/a' : d.colab.rate_per_h.toFixed(2)} /h</div>
+            </div>
+            <div className={`rounded border p-2 ${d.colab.active > 0 && (d.colab.rate_per_h ?? 0) > 0 ? 'border-rose-500/40 bg-rose-500/10' : 'border-zinc-800 bg-zinc-950/60'}`}>
+              <div className="text-[10px] text-zinc-500">Active runtimes</div>
+              <div className={`font-mono ${d.colab.active > 0 && (d.colab.rate_per_h ?? 0) > 0 ? 'text-rose-300' : 'text-zinc-200'}`}>{d.colab.active}</div>
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <div className="text-xs font-medium text-zinc-300">Boosts today</div>
+            {d.today.boosts.length === 0 ? (
+              <p className="text-[11px] text-zinc-500">None.</p>
+            ) : d.today.boosts.map((b, i) => (
+              <div key={b.id ?? i} className="rounded border border-sky-500/20 bg-sky-500/5 px-2 py-1 text-[11px] text-zinc-300">
+                <span className="font-mono text-sky-300">+{b.amount}</span> {b.purpose || b.kind}
+              </div>
+            ))}
+          </div>
+
+          <div className="space-y-1">
+            <div className="text-xs font-medium text-zinc-300">Recent ledger</div>
+            {d.ledger.length === 0 ? (
+              <p className="text-[11px] text-zinc-500">No entries yet.</p>
+            ) : (
+              <div className="max-h-48 space-y-1 overflow-y-auto">
+                {d.ledger.slice(0, 10).map((r, i) => (
+                  <div key={r.id ?? i} className="rounded bg-zinc-950/60 px-2 py-1 text-[11px]">
+                    <div className="flex justify-between gap-2">
+                      <span className="text-zinc-300">{r.kind} <span className="font-mono text-zinc-400">{r.amount}</span></span>
+                      <span className="shrink-0 text-zinc-600">{hhmm(r.created_at)}</span>
+                    </div>
+                    {r.purpose && <div className="break-words text-zinc-500">{r.purpose}</div>}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <details className="rounded border border-zinc-800 bg-zinc-950/40">
+            <summary className="cursor-pointer px-2 py-1.5 text-xs font-medium text-zinc-300">Edit budgets</summary>
+            <div className="space-y-3 border-t border-zinc-800 p-2">
+              {fld('colab_cu_per_day', 'Colab units per day', 'Most Colab compute units the lab may spend in one day.', d.bounds.colab_cu_per_day)}
+              {fld('colab_max_session_h', 'Max Colab session (hours)', 'A single Colab runtime is stopped after this long.', d.bounds.colab_max_session_h)}
+              {fld('auto_agent_turns_per_day', 'AI self-started turns per day', 'Daily limit on work the AI starts without you.', d.bounds.auto_agent_turns_per_day, 0, '1')}
+              {fld('untracked_job_max_h', 'Max untracked job (hours)', 'Background jobs the lab is not tracking are flagged after this long.', d.bounds.untracked_job_max_h, 0.1)}
+              <div className="rounded border border-zinc-800 p-2 space-y-2">
+                <p className="text-[10px] text-zinc-500">Your monthly Colab allowance and the day it renews. This lets the AI use leftover units before they reset. Leave blank to turn off.</p>
+                {fld('colab_cycle_cu', 'Monthly Colab allowance (CU)', 'Units you get each month.', undefined, 0)}
+                {fld('colab_cycle_reset_day', 'Renews on day of month', '1 to 28.', 28, 1, '1')}
+              </div>
+              <label className="block space-y-0.5 text-xs">
+                <span className="text-zinc-300">Reason (required)</span>
+                <input
+                  value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Why are you changing this?"
+                  className="w-full min-w-0 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200"
+                />
+              </label>
+              <div className="flex items-center gap-2">
+                <button onClick={save} disabled={saving} className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50">
+                  {saving ? 'Saving...' : 'Save'}
+                </button>
+                {msg && <span className={`text-xs ${msg.startsWith('error') ? 'text-rose-400' : 'text-emerald-400'}`}>{msg}</span>}
+              </div>
+            </div>
+          </details>
+        </>
+      )}
+    </Section>
+  );
+}
+
 export function WatchdogsView({ compact = false, onStatus }: { compact?: boolean; onStatus?: (s: GuardStatus) => void }) {
   const [data, setData] = useState<WatchdogStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -527,6 +737,8 @@ export function WatchdogsView({ compact = false, onStatus }: { compact?: boolean
         {data.guards.length === 0 && <p className="text-xs text-zinc-500">No guards reported.</p>}
       </div>
       )}
+
+      <BudgetsSection compact={compact} />
 
       {data.limits && data.limits.settings && <SafetyLimits limits={data.limits} onChanged={load} compact={compact} />}
 

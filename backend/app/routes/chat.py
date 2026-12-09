@@ -369,6 +369,26 @@ def _on_watcher_triggered(watcher: dict[str, Any], reason: str) -> bool:
             if not already_queued:
                 PENDING_MANUAL_WATCHERS.append((watcher, reason))
         return False
+    try:
+        from ..services import budgets as _bg
+
+        chk = _bg.check("agent_turn", 1)
+        if not chk["allowed"]:
+            from ..services.watchdog import record_watchdog_event as _rwe
+
+            _rwe("warn", "agent_budget_exhausted",
+                 f"Autonomous agent turns used {chk['used']:g}/{chk['cap']:g} today; skipped trigger '{watcher.get('name')}'",
+                 "skipped", dedupe_window_s=3600)
+            try:
+                from ..services.notify import push as _push
+
+                _push("Agent budget reached", "Autonomous AI turns hit today's limit; further automatic runs are paused until tomorrow.",
+                      dedupe_key="agent-budget-" + time.strftime("%Y%m%d"), dedupe_s=86400)
+            except Exception:
+                pass
+            return False
+    except Exception:
+        pass
     trigger_prompt = f"[WATCHER: {watcher.get('name')}]\n{reason}\n\nINSTRUCTION:\n{watcher.get('prompt')}"
     with db_session() as conn:
         conn.execute(
@@ -398,6 +418,12 @@ def _on_watcher_triggered(watcher: dict[str, Any], reason: str) -> bool:
         workflow_preset="chat",
         conversation_id=conv_id,
     )
+    try:
+        from ..services import budgets as _bg
+
+        _bg.record("agent_turn", 1, f"watcher: {watcher.get('name')} - {reason[:120]}", str(watcher.get("id") or ""))
+    except Exception:
+        pass
     wid = str(watcher.get("id") or "")
     if wid.startswith("exp-auto-") and wid[9:].isdigit():
         with db_session() as conn:

@@ -782,6 +782,220 @@ def _lab_is_busy() -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------
+# Compute budgets: Colab session enforcement + untracked local jobs
+# ---------------------------------------------------------------------------
+_UNTRACKED_WARNED: set[int] = set()
+_UNTRACKED_TERMED: dict[int, float] = {}
+_CPU_PREV: dict[int, tuple[float, float]] = {}  # pid -> (cpu_seconds, monotonic)
+_COLAB_UNMANAGED_SEEN: dict[str, float] = {}
+_CLK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+
+
+def _budget_push(title: str, msg: str, priority: str = "default", key: str | None = None) -> None:
+    try:
+        from .notify import push  # type: ignore
+
+        push(title, msg[:160], priority=priority, dedupe_key=key, dedupe_s=3600)
+    except Exception:
+        pass
+
+
+def select_untracked_jobs(
+    procs: list[dict[str, Any]],
+    limit_s: float,
+    exclude_pids: set[int],
+    exp_pgids: set[int],
+    warn_frac: float = 0.8,
+    cpu_min: float = 5.0,
+    rss_min: int = 500 * _MB,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Pure selection. procs: pid, pgid, age_s, cmd, rss, cpu_pct. Returns (to_kill, to_warn)."""
+    kill: list[dict[str, Any]] = []
+    warn: list[dict[str, Any]] = []
+    for p in procs:
+        if p["pid"] in exclude_pids or p.get("pgid") in exp_pgids:
+            continue
+        if "claude" in (p.get("cmd") or "").lower():
+            continue
+        if not (p.get("cpu_pct", 0.0) > cpu_min or p.get("rss", 0) > rss_min):
+            continue
+        if p["age_s"] > limit_s:
+            kill.append(p)
+        elif p["age_s"] > limit_s * warn_frac:
+            warn.append(p)
+    return kill, warn
+
+
+def _read_proc_stat(pid: int) -> tuple[int, float, float] | None:
+    """Returns (pgid, cpu_seconds, start_seconds_since_boot)."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text()
+        f = raw.rsplit(")", 1)[1].split()
+        return int(f[2]), (int(f[11]) + int(f[12])) / _CLK, int(f[19]) / _CLK
+    except Exception:
+        return None
+
+
+def _collect_untracked_candidates() -> list[dict[str, Any]]:
+    from . import memory_guard as mg
+
+    try:
+        uptime = float(Path("/proc/uptime").read_text().split()[0])
+    except Exception:
+        return []
+    now = time.monotonic()
+    out = []
+    seen = set()
+    for p in mg.list_cgroup_procs():
+        st = _read_proc_stat(p["pid"])
+        if not st:
+            continue
+        pgid, cpu_s, start_s = st
+        seen.add(p["pid"])
+        prev = _CPU_PREV.get(p["pid"])
+        cpu_pct = 0.0
+        if prev and now > prev[1]:
+            cpu_pct = max(0.0, (cpu_s - prev[0]) / (now - prev[1]) * 100.0)
+        _CPU_PREV[p["pid"]] = (cpu_s, now)
+        out.append({**p, "pgid": pgid, "age_s": uptime - start_s, "cpu_pct": cpu_pct})
+    for k in [k for k in _CPU_PREV if k not in seen]:
+        _CPU_PREV.pop(k, None)
+    return out
+
+
+def check_untracked_jobs() -> list[str]:
+    from . import budgets as bg
+    from . import memory_guard as mg
+
+    acts: list[str] = []
+    now = time.monotonic()
+    for pid, t in list(_UNTRACKED_TERMED.items()):  # escalate to SIGKILL after 30 s
+        if now - t >= 30:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                _log.exception("untracked SIGKILL failed")
+            _UNTRACKED_TERMED.pop(pid, None)
+    limit_s = float(bg.get_settings()["untracked_job_max_h"]) * 3600
+    exclude = set(mg.parent_chain(os.getpid()))
+    # Direct children of the Lab server are its own helpers (agent CLIs like claude/agy, keep-awake):
+    # never auto-killed. The jobs THOSE agents start are grandchildren and still count as untracked.
+    try:
+        for c in Path(f"/proc/{os.getpid()}/task/{os.getpid()}/children").read_text().split():
+            exclude.add(int(c))
+    except Exception:
+        pass
+    exp_pgids: set[int] = set()
+    with db_session() as conn:
+        for r in conn.execute("SELECT pid FROM experiments WHERE status IN ('running','paused') AND pid IS NOT NULL").fetchall():
+            try:
+                exp_pgids.add(os.getpgid(int(r["pid"])))
+                exclude.add(int(r["pid"]))
+            except Exception:
+                pass
+    kill, warn = select_untracked_jobs(_collect_untracked_candidates(), limit_s, exclude, exp_pgids)
+    for p in warn:
+        if p["pid"] in _UNTRACKED_WARNED:
+            continue
+        _UNTRACKED_WARNED.add(p["pid"])
+        record_watchdog_event("warn", "untracked_job_old",
+                              f"Untracked job pid {p['pid']} ({p['name']}) is {p['age_s']/3600:.1f} h old; limit {limit_s/3600:g} h. Use the experiment queue.",
+                              "warned")
+    for p in kill:
+        if p["pid"] in _UNTRACKED_TERMED:
+            continue
+        try:
+            os.kill(p["pid"], signal.SIGTERM)
+        except ProcessLookupError:
+            continue
+        _UNTRACKED_TERMED[p["pid"]] = now
+        msg = f"Untracked job pid {p['pid']} ({p['name']}) ran {p['age_s']/3600:.1f} h > {limit_s/3600:g} h limit"
+        record_watchdog_event("critical", "untracked_job_killed", msg, "SIGTERM")
+        _budget_push("Lab stopped a long job", "A background job outside the experiment queue ran too long and was stopped.", "high", "untracked-kill")
+        acts.append(msg)
+    return acts
+
+
+def _colab_run(binp: str, args: list[str]) -> bool:
+    import subprocess
+
+    try:
+        subprocess.run([binp] + args, timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except Exception:
+        return False
+
+
+def _colab_session_names() -> list[str]:
+    try:
+        f = Path.home() / ".config/colab-cli/sessions.json"
+        data = json.loads(f.read_text() or "{}")
+        if isinstance(data, dict) and isinstance(data.get("sessions"), (list, dict)):
+            data = data["sessions"]
+        if isinstance(data, dict):
+            return [str(k) for k in data]
+        return [str(i.get("name") or i.get("session")) for i in data if isinstance(i, dict) and (i.get("name") or i.get("session"))]
+    except Exception:
+        return []
+
+
+def check_colab_budget() -> list[str]:
+    from . import budgets as bg
+
+    acts: list[str] = []
+    binp = bg.colab_bin()
+    if not binp:
+        return acts
+    snap = bg.colab_usage()  # throttled to once per 10 min
+    meta = bg.colab_meta()
+    now = time.time()
+    changed = False
+    for name, m in list(meta.items()):
+        if now > float(m.get("deadline", now + 1)):
+            _colab_run(binp, ["stop", "-s", name])
+            meta.pop(name, None)
+            changed = True
+            msg = f"Colab session '{name}' passed its {m.get('max_h', '?')} h limit and was stopped"
+            record_watchdog_event("critical", "colab_auto_stopped", msg, "colab stop")
+            _budget_push("Colab session stopped", "A Colab runtime hit its time limit and was stopped.", "high", f"colab-stop-{name}")
+            acts.append(msg)
+    if changed:
+        bg.set_colab_meta(meta)
+    if snap and int(snap.get("active") or 0) > 0:
+        names = [n for n in _colab_session_names() if n not in meta]
+        unmanaged_n = len(names) if names else max(0, int(snap["active"]) - len(meta))
+        limit_s = float(bg.get_settings()["colab_max_session_h"]) * 3600
+        if unmanaged_n > 0:
+            keys = names or ["*"]
+            for k in keys:
+                first = _COLAB_UNMANAGED_SEEN.setdefault(k, now)
+                if now - first > limit_s:
+                    _colab_run(binp, ["stop", "-s", k] if k != "*" else ["stop", "--all"])
+                    _COLAB_UNMANAGED_SEEN.pop(k, None)
+                    record_watchdog_event("warn", "colab_unmanaged_stopped",
+                                          f"Colab session started outside labctl ran > {limit_s/3600:g} h and was stopped", "colab stop")
+                    _budget_push("Colab session stopped", "A Colab runtime started outside the lab ran too long and was stopped.", "high", "colab-unmanaged")
+                    acts.append("unmanaged colab stopped")
+        else:
+            _COLAB_UNMANAGED_SEEN.clear()
+    else:
+        _COLAB_UNMANAGED_SEEN.clear()
+    bg.maybe_push_unused_budget()
+    return acts
+
+
+def run_budget_checks() -> None:
+    for fn in (check_colab_budget, check_untracked_jobs):
+        try:
+            fn()
+        except Exception:
+            _log.exception("budget check %s failed", getattr(fn, "__name__", "?"))
+
+
+
 async def watchdog_loop(stop_event: asyncio.Event) -> None:
     """Never dies: every step is isolated; failures are logged and the loop keeps going."""
     while not stop_event.is_set():
@@ -800,6 +1014,7 @@ async def watchdog_loop(stop_event: asyncio.Event) -> None:
             run_watchdog_check,
             run_guardrail_checks,
             lambda: set_keep_awake(_lab_is_busy()),
+            run_budget_checks,
             lambda: evaluate_watchers(on_trigger=_WATCHER_CALLBACK)
             if RESOURCE_MODES.get(mode, {}).get("allow_cloud_agents", True)
             else None,

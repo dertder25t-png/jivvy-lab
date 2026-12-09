@@ -356,6 +356,13 @@ def get_cloudflare_config() -> dict[str, Any]:
 
 @router.post("/api/portability/cloudflare/quick-tunnel/start")
 def start_quick_tunnel() -> dict[str, Any]:
+    raise HTTPException(
+        status_code=410,
+        detail="Quick tunnels are disabled (no login). Use the Cloudflare Access named tunnel.",
+    )
+
+
+def _start_quick_tunnel_disabled() -> dict[str, Any]:
     global _TUNNEL_PROC, _TUNNEL_URL
     tools = discover_cli_tools()
     cf = tools.get("cloudflared", {})
@@ -547,6 +554,20 @@ def watchdog_status() -> dict[str, Any]:
             return "warn", f"{len(items)} active, oldest {max(old):.1f} h - stop with: labctl colab stop --all", th, None
         return "ok", f"{len(items)} active", th, None
 
+    def g_budget():
+        from ..services import budgets as _bg
+
+        t = _bg.summary()
+        parts, worst = [], "ok"
+        for label, u, c in (("Colab CU", t["colab_cu_used"], t["colab_cu_cap"]), ("agent turns", t["agent_turns_used"], t["agent_turns_cap"])):
+            frac = (u / c) if c else 0.0
+            if frac >= 1.0:
+                worst = "critical"
+            elif frac >= 0.8 and worst != "critical":
+                worst = "warn"
+            parts.append(f"{label} {u:g}/{c:g}")
+        return worst, "today: " + ", ".join(parts), {"warn_at_pct": 80}, None
+
     watchers: list[dict[str, Any]] = []
     try:
         with db_session() as conn:
@@ -567,6 +588,7 @@ def watchdog_status() -> dict[str, Any]:
         _guard_entry("db_health", "Database health", "Checks the lab database is in safe mode and not corrupted.", g_db),
         _guard_entry("keep_awake", "Keep awake", "Stops the laptop sleeping while the lab is busy.", g_awake),
         _guard_entry("agent_watchers", "Agent watchers", "Background watchers that wake an agent when something happens.", g_watchers),
+        _guard_entry("compute_budget", "Compute budget", "Daily limits on Colab compute units and autonomous AI turns.", g_budget),
         _guard_entry("colab_sessions", "Colab sessions", "Warns when a paid Colab runtime has been left running too long.", g_colab),
     ]
     try:

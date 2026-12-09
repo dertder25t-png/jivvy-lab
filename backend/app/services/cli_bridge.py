@@ -221,6 +221,17 @@ def build_builder_context(plan_text: str) -> str:
         "the raw `colab`. Read `labctl colab skill` once for usage. Prefer `colab run` (ephemeral) over `new`, and "
         "always `labctl colab stop -s NAME` (or `--all`) when done. Paid GPU/TPU starts ask the user for approval."
     )
+    parts.append(
+        "COMPUTE_BUDGET_RULES (compute is limited; every spend needs a purpose):\n"
+        "- Every job needs a stated purpose and expected outcome. Estimate compute (CU, hours, RAM) first and pick the "
+        "smallest config that answers the question (smoke test on small data first).\n"
+        "- Run `labctl budget` first. Always pass --max-hours (and --purpose, --est-cu for `labctl colab new/run`). "
+        "Stop sessions as soon as the result is in.\n"
+        "- `labctl budget boost colab|agent --evidence \"...\" --ref exp#N` only with concrete evidence (metric trend / exp id); "
+        "a second boost the same day needs user approval.\n"
+        "- Never leave servers/runtimes running without a purpose; untracked jobs past the age limit are killed. "
+        "Prefer the experiment queue (has max_runtime) over ad-hoc nohup."
+    )
     return "\n\n".join(parts)
 
 
