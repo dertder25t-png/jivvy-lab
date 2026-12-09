@@ -1,8 +1,8 @@
 {
   "id": "d6_media_player_commands",
-  "title": "Handle a new setSpeed command in three places",
-  "failure_mode": "union_exhaustiveness",
-  "prompt": "The Command union in src/types.ts gained `setSpeed` ({ rate }). The project no longer type-checks and the new command does nothing. Required: the reducer (src/reducer.ts) sets state.speed to rate clamped into 0.5..2 (every command is also appended to history); describeCommand (src/helpers.ts) returns `Speed <rate>x`; in src/Component.tsx setSpeed belongs to the \"settings\" group like setVolume, and the panel shows `Speed: <speed>x`. Keep the exhaustive-switch style. Editable files: src/reducer.ts, src/helpers.ts, src/Component.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "title": "Handle setSpeed and parse unknown commands without casts",
+  "failure_mode": "union_exhaustiveness + unknown narrowing + value/type imports",
+  "prompt": "The Command union in src/types.ts gained `setSpeed` ({ rate }), and the commands endpoint http://localhost/api/commands now returns untrusted JSON that must be validated, not asserted. The project no longer type-checks and the new command does nothing. The project compiles with TypeScript `verbatimModuleSyntax`: imports of runtime values from the fixed src/types.ts (`COMMAND_TYPES`, `SPEED_MIN`, `SPEED_MAX`, `initialState`) must be plain imports, while imports used only as types (`Command`, `CommandType`, `PlayerState`, `Action`) must use `import type`. Required: (1) the reducer (src/reducer.ts) sets state.speed to rate clamped into SPEED_MIN..SPEED_MAX (every command is also appended to history); (2) describeCommand (src/helpers.ts) returns `Speed <rate>x`; (3) src/helpers.ts also exports `parseCommands(raw: unknown): { commands: Command[]; invalid: number }`: when raw is not an array it returns { commands: [], invalid: 1 }; otherwise each entry is kept (in order) if it is a non-null, non-array object whose `type` is one of COMMAND_TYPES and that has the required field with the right type (play: `trackId` string; seek: `toSec` finite number; setVolume: `level` finite number; setSpeed: `rate` finite number; pause: none; extra properties are dropped), and every other entry is counted in `invalid`; (4) in src/Component.tsx the fetched body is `unknown`: pass it through parseCommands, dispatch only the valid commands, setSpeed belongs to the \"settings\" group like setVolume, the panel shows `Speed: <speed>x`, and when invalid > 0 it additionally shows `Invalid commands: <n>` (nothing when 0). Keep the exhaustive-switch style. Narrow with typeof, `in`, Array.isArray and similar checks only: type assertions (`as` casts, including `as const`, and angle-bracket casts), `any`, @ts-ignore and @ts-expect-error are forbidden in the editable files, and a test scans their full text (comments included) for them, so avoid the word `as` followed by another word even in comments. Editable files: src/reducer.ts, src/helpers.ts, src/Component.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
   "editable": [
     "src/reducer.ts",
     "src/helpers.ts",
@@ -14,6 +14,9 @@
     "src/types.ts"
   ],
   "starter_fails": "both",
-  "starter_fails_why": "tsc: setSpeed not assignable to never in reducer.ts, helpers.ts and Component.tsx; vitest: speed stays 1 and no log text",
-  "target_tokens": 1050
+  "starter_fails_why": "tsc: setSpeed not assignable to never in reducer.ts, helpers.ts and Component.tsx; vitest: parseCommands is a stub (no parsing, no invalid count), speed stays 1, no log text; the no-cast test also guards the fix",
+  "target_tokens": 1700,
+  "tsconfig_extra": {
+    "verbatimModuleSyntax": true
+  }
 }

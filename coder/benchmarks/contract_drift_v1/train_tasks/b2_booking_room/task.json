@@ -1,18 +1,22 @@
 {
   "id": "b2_booking_room",
-  "title": "Propagate branded RoomId through availability check and booking",
-  "failure_mode": "branded_type_propagation",
-  "prompt": "src/types.ts now defines a branded RoomId (with the fixed helper parseRoomId, which returns RoomId | null) and a stricter BookingRequest. The project no longer type-checks, and BookingForm must validate input before touching the network. Required behaviour on submit, in this order: trim the room id and validate it with parseRoomId, otherwise show an alert `Invalid room id`; trim the guest name and, if empty, show an alert `Guest name is required`; both failures make no network request. Then call checkAvailability with the validated RoomId; if the room is not available show an alert `Room <id> is not available` and do not book. Otherwise call createBooking with { roomId, nights: Number(selected nights), guest } and show a status `Booked <id>: <reference>`. Request failures show the thrown error message. Fix the code so it type-checks in strict mode and the tests pass, without using type assertions (`as`), `any` or ts-ignore comments. Editable files: src/api.ts, src/Component.tsx. Return the full contents of every file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`. The tests and mock server are fixed and visible; do not edit them.",
+  "title": "Branded RoomId plus unknown response narrowing and a runtime RoomFullError",
+  "failure_mode": "branded_type_propagation + unknown narrowing + instanceof on runtime class under verbatimModuleSyntax",
+  "prompt": "src/types.ts defines a branded RoomId (with the fixed helper parseRoomId, which returns RoomId | null) and a stricter BookingRequest; src/errors.ts defines the fixed runtime class `RoomFullError extends Error` with a numeric field `waitlistPosition` (constructor takes the position). The project no longer type-checks, response bodies are currently trusted blindly, and BookingForm must validate input before touching the network. The tsconfig uses verbatimModuleSyntax: use `import type` only for pure types/interfaces and a plain `import` for runtime values (classes, functions such as parseRoomId and RoomFullError). Required behaviour on submit, in this order: trim the room id and validate it with parseRoomId, otherwise show an alert `Invalid room id`; trim the guest name and, if empty, show an alert `Guest name is required`; both failures make no network request. Then call checkAvailability(roomId: RoomId) and if the room is not available show an alert `Room <id> is not available` and do not book. Otherwise call createBooking({ roomId, nights: Number(selected nights), guest }) and show a status `Booked <id>: <reference>`. API contracts (src/api.ts): every response body must be read as `unknown` and narrowed at runtime with typeof / `in` / Array.isArray checks. checkAvailability GETs http://localhost/api/rooms/<id>/availability; a non-OK response throws Error(`Availability check failed (<status>)`); an OK body must be an object whose `available` is a boolean, otherwise throw Error(`Malformed availability response`); it returns { roomId, available }. createBooking POSTs the request as JSON to http://localhost/api/bookings. On a non-OK response: if the status is 409 and the body (read leniently: a body that is not valid JSON counts as no body) is an object with `code` equal to \"room_full\" and a numeric `waitlist`, throw new RoomFullError(waitlist); every other non-OK response throws Error(`Booking failed (<status>)`). On an OK response the body must be an object with a string `reference`, otherwise throw Error(`Malformed booking response`); return { reference }. BookingForm must handle failures in `catch (err: unknown)`: if `err instanceof RoomFullError` show the alert `Room is full: waitlist position <waitlistPosition>`; otherwise, if it is an Error show its message; otherwise `Something went wrong`. Type assertions (`as` casts, including `as const`, and angle-bracket casts), the `any` type and ts-ignore comments are forbidden in the editable files (a test checks this, so do not even write those words in comments). Editable files: src/api.ts, src/Component.tsx. Return the full contents of every file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`. The tests, src/errors.ts, src/types.ts and the mock server are fixed and visible; do not edit them.",
   "editable": [
     "src/api.ts",
     "src/Component.tsx"
   ],
   "fixed": [
     "src/types.ts",
+    "src/errors.ts",
     "src/Component.test.tsx",
     "src/mocks/server.ts"
   ],
   "starter_fails": "both",
-  "starter_fails_why": "tsc: api.ts assigns raw-string LooseBooking to BookingRequest (RoomId); vitest: malformed room ids and empty guest names are sent to the API",
-  "target_tokens": 1050
+  "starter_fails_why": "tsc: api.ts assigns raw-string LooseBooking to BookingRequest (RoomId); vitest: malformed room ids/empty guests are sent, bodies are trusted unchecked, RoomFullError is never produced or narrowed",
+  "target_tokens": 1450,
+  "tsconfig_extra": {
+    "verbatimModuleSyntax": true
+  }
 }

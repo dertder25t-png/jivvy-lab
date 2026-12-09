@@ -2,17 +2,22 @@
   "id": "d1_vehicle_telemetry",
   "title": "Handle a new telemetry event kind",
   "failure_mode": "union_exhaustiveness",
-  "prompt": "The TelemetryEvent union in src/types.ts gained a `fault` kind (code, severity \"low\"|\"high\"). The project no longer type-checks and fault events do not render or count correctly. A fault is shown as `Fault <code> (<severity>)` and counts toward the alert total only when its severity is \"high\" (existing rules unchanged: speed alerts above 130 km/h, battery alerts below 20 percent). Keep the exhaustive-switch style. Editable files: src/reducer.ts, src/Component.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "prompt": "TelemetryFeed shows vehicle telemetry from http://localhost/api/telemetry. The TelemetryEvent union in src/types.ts gained a `fault` kind (code, severity of type FaultSeverity = \"low\" | \"high\"). The project no longer type-checks and needs these changes. (1) Rendering/alerts: a fault is shown as `Fault <code> (<severity>)` and counts toward the alert total only when severity is \"high\"; existing rules are unchanged: speed alerts above SPEED_ALERT_KMH, battery alerts below BATTERY_ALERT_PERCENT (both constants come from src/types.ts). Keep the exhaustive-switch style (`never` check). (2) Untrusted payload: the response JSON must be treated as `unknown`. src/parse.ts must export `parseEvents(raw: unknown): TelemetryEvent[]`, which returns [] unless raw is an array, and otherwise keeps (in order) only entries that are valid events and silently drops the rest: a non-array object with a string `id` and kind \"speed\" with a finite number `kmh`, kind \"battery\" with a finite number `percent`, or kind \"fault\" with a string `code` and a `severity` that is one of FAULT_SEVERITIES; unknown extra properties are dropped. It must also export `readVehicleId(raw: unknown): string`, returning raw.vehicleId when raw is a non-array object whose `vehicleId` is a non-empty string, otherwise \"unknown\". (3) Errors: src/errors.ts (fixed) exports the runtime class `TelemetryAuthError extends Error` with a readonly string field `vehicleId` (constructor takes the vehicle id). In TelemetryFeed, a 401 response must be turned into `new TelemetryAuthError(readVehicleId(<parsed JSON body>))`; any other non-OK status is a generic Error. The component must catch with `catch (err: unknown)` and use `err instanceof TelemetryAuthError` to render, inside an element with role=\"alert\", the exact text `Sign in required for vehicle <vehicleId>`; for any other failure (HTTP error, network error, generic Error) it renders the exact text `Telemetry unavailable` in the role=\"alert\" element. On success no alert is rendered, and the events are those returned by parseEvents(<parsed JSON>), with the Alerts count as before. The project compiles with TypeScript `verbatimModuleSyntax`: use plain imports for runtime values (classes, consts such as TelemetryAuthError, FAULT_SEVERITIES, initialState) and `import type` for types only. Type assertions (`as` casts, including `as const`, and angle-bracket casts), `any` and @ts-ignore are forbidden in the editable files (a test checks this); narrow `unknown` with typeof / `in` / Array.isArray / instanceof only. Editable files: src/parse.ts, src/reducer.ts, src/Component.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
   "editable": [
+    "src/parse.ts",
     "src/reducer.ts",
     "src/Component.tsx"
   ],
   "fixed": [
     "src/Component.test.tsx",
     "src/mocks/server.ts",
-    "src/types.ts"
+    "src/types.ts",
+    "src/errors.ts"
   ],
   "starter_fails": "both",
-  "starter_fails_why": "tsc: fault not assignable to never in reducer.ts isAlert and Component.tsx describe; vitest: fault rendered as object",
-  "target_tokens": 750
+  "starter_fails_why": "tsc: fault not assignable to never in reducer.ts isAlert and Component.tsx describe; vitest: parseEvents/readVehicleId stubs, no 401/error handling, fault rendered as object",
+  "target_tokens": 1600,
+  "tsconfig_extra": {
+    "verbatimModuleSyntax": true
+  }
 }

@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
+import { loadFields } from "./api";
+import { FormLoadError } from "./errors";
 import { validateAll } from "./validate";
 import type { Errors, FieldSpec, Values } from "./types";
 
@@ -23,16 +25,15 @@ export function DynamicForm() {
   const [values, setValues] = useState<Values>({});
   const [errors, setErrors] = useState<Errors>({});
   const [saved, setSaved] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
-    fetch("http://localhost/api/form")
-      .then((res) => res.json())
-      .then((specs: FieldSpec[]) => {
-        if (!active) return;
-        setFields(specs);
-        setValues(Object.fromEntries(specs.map((f) => [f.name, initialValue(f)])));
-      });
+    loadFields().then((specs) => {
+      if (!active) return;
+      setFields(specs);
+      setValues(Object.fromEntries(specs.map((f) => [f.name, initialValue(f)])));
+    });
     return () => {
       active = false;
     };

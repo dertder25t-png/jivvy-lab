@@ -1,3 +1,4 @@
+import { SPEED_MAX, SPEED_MIN } from "./types";
 import type { Action, Command, PlayerState } from "./types";
 
 function clamp(n: number, lo: number, hi: number): number {
@@ -16,7 +17,7 @@ export function applyCommand(state: PlayerState, c: Command): PlayerState {
     case "setVolume":
       return { ...next, volume: clamp(c.level, 0, 100) };
     case "setSpeed":
-      return { ...next, speed: clamp(c.rate, 0.5, 2) };
+      return { ...next, speed: clamp(c.rate, SPEED_MIN, SPEED_MAX) };
     default: {
       const unhandled: never = c;
       return unhandled;

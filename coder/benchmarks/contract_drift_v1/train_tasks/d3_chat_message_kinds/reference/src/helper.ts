@@ -1,3 +1,4 @@
+import { PREVIEW_LIMIT } from "./types";
 import type { ChatMessage, MessageKind } from "./types";
 
 export const kindLabels: Record<MessageKind, string> = {
@@ -12,7 +13,7 @@ export const kindOrder: MessageKind[] = ["text", "image", "file", "poll"];
 export function previewOf(m: ChatMessage): string {
   switch (m.kind) {
     case "text":
-      return m.text;
+      return m.text.length > PREVIEW_LIMIT ? `${m.text.slice(0, PREVIEW_LIMIT)}…` : m.text;
     case "image":
       return `Image: ${m.alt}`;
     case "file":

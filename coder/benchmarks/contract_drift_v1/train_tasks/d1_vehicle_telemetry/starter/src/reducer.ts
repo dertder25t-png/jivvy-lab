@@ -1,11 +1,12 @@
+import { BATTERY_ALERT_PERCENT, SPEED_ALERT_KMH } from "./types";
 import type { Action, State, TelemetryEvent } from "./types";
 
 export function isAlert(e: TelemetryEvent): boolean {
   switch (e.kind) {
     case "speed":
-      return e.kmh > 130;
+      return e.kmh > SPEED_ALERT_KMH;
     case "battery":
-      return e.percent < 20;
+      return e.percent < BATTERY_ALERT_PERCENT;
     default: {
       const unhandled: never = e;
       return unhandled;

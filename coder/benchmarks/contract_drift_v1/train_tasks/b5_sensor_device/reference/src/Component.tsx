@@ -26,8 +26,14 @@ export function PairingForm() {
     try {
       const devices = await pairAndList(gatewayId, deviceId);
       setDone(`Paired on ${gatewayId}: ${devices.map((d) => d.label).join(", ")}`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Something went wrong");
+    } catch (err: unknown) {
+      if (err instanceof Error) {
+        setError(err.message);
+      } else if (typeof err === "string" && err !== "") {
+        setError(err);
+      } else {
+        setError("Something went wrong");
+      }
     }
   }
 

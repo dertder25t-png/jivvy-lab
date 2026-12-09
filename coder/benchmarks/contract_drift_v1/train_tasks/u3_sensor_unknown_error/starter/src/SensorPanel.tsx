@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { fetchReading } from "./api";
+import { fetchReadingRaw } from "./api";
+import { parseReading } from "./reading";
 import type { Reading } from "./types";
 
 export function SensorPanel() {
@@ -9,7 +10,7 @@ export function SensorPanel() {
   useEffect(() => {
     async function load() {
       try {
-        setReading(await fetchReading());
+        setReading(parseReading(await fetchReadingRaw()));
       } catch (err: unknown) {
         setError("Sensor error");
       }

@@ -1,12 +1,13 @@
 {
   "id": "u3_sensor_unknown_error",
-  "title": "Narrow unknown caught values without casts",
-  "failure_mode": "unknown narrowing: reading status/message from catch (err: unknown)",
+  "title": "Narrow unknown payloads and caught values without casts (verbatimModuleSyntax)",
+  "failure_mode": "unknown narrowing: reading payload/status/message from unknown without `as`, plus value vs type imports",
   "starter_fails": "vitest",
-  "starter_fails_why": "describeError is a stub returning 'Unknown error' and SensorPanel ignores the caught value",
-  "prompt": "SensorPanel loads a temperature reading. fetchReading (src/api.ts, fixed) can reject with an HttpError (has numeric status; message is the response text), a plain string ('Malformed reading'), or an Error thrown by fetch itself (network failure). Implement `describeError(err: unknown): { status: number | null; message: string }` in src/errors.ts: a string becomes { status: null, message: <the string> }; an object with a string `message` gives that message, and its numeric `status` when it has one (otherwise null); anything else gives { status: null, message: 'Unknown error' }. Do it by narrowing the unknown value (typeof / `in` / instanceof) - no `as` casts and no `any`. Then make SensorPanel (src/SensorPanel.tsx) use it in its `catch (err: unknown)` block and show, inside role=\"alert\", 'Sensor error (<status>): <message>' when a status exists, otherwise 'Sensor error: <message>'. Editable files: src/errors.ts, src/SensorPanel.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "starter_fails_why": "describeError and parseReading are stubs (always 'Unknown error' / throws 'Malformed reading') and SensorPanel ignores the caught value and the critical level",
+  "prompt": "SensorPanel loads a temperature reading. The project compiles with TypeScript `verbatimModuleSyntax`: imports of runtime values (`HttpError`, `Level`, `parseSensorId`) must be plain imports, while imports that are only types (`Reading`, `SensorId`, `ErrorInfo`) must use `import type`; `Level` is both a const object and a union type of the same name. The fixed src/api.ts exports `fetchReadingRaw(): Promise<unknown>`: it rejects with an HttpError (numeric `status`; message is the response text) for a non-2xx response, rejects with whatever fetch throws on a network failure, and otherwise resolves with the untrusted JSON body typed `unknown`. The fixed src/types.ts defines `Reading { sensorId: SensorId; celsius: number; level: Level }`, the branded `SensorId`, the runtime helper `parseSensorId(raw: string): SensorId | null` and the `Level` const (Normal, Warn, Critical). Implement: (1) `describeError(err: unknown): { status: number | null; message: string }` in src/errors.ts: a string becomes { status: null, message: <the string> }; a non-null object with a string `message` gives that message and its numeric `status` when it has a number `status` (otherwise null); anything else, including an object without a string `message`, gives { status: null, message: 'Unknown error' }. (2) `parseReading(raw: unknown): Reading` in src/reading.ts: returns a Reading only when the payload is a non-array object with a string `sensorId` accepted by `parseSensorId` (use its result as the branded id), a finite number `celsius`, and a `level` equal to one of the Level values; extra properties are dropped; otherwise it throws the plain string 'Malformed reading' (not an Error). (3) SensorPanel (src/SensorPanel.tsx) calls parseReading on the result of fetchReadingRaw inside `try/catch (err: unknown)` and shows: `Loading…` while loading; the reading as `<sensorId>: <celsius>°C`, with ` (critical)` appended when level is Level.Critical; on failure, inside role=\"alert\", `Sensor error (<status>): <message>` when describeError gives a status, otherwise `Sensor error: <message>`. All narrowing must be done with typeof / `in` / Array.isArray / instanceof checks and type guards: type assertions (`as` casts, including `as const`, and angle-bracket casts), `any` and @ts-ignore are forbidden in the editable files (a test checks this). Editable files: src/errors.ts, src/reading.ts, src/SensorPanel.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
   "editable": [
     "src/errors.ts",
+    "src/reading.ts",
     "src/SensorPanel.tsx"
   ],
   "fixed": [
@@ -15,5 +16,8 @@
     "src/SensorPanel.test.tsx",
     "src/mocks/server.ts"
   ],
-  "target_tokens": 550
+  "target_tokens": 900,
+  "tsconfig_extra": {
+    "verbatimModuleSyntax": true
+  }
 }

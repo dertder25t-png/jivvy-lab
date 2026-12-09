@@ -2,9 +2,9 @@
   "id": "u1_shipment_guard",
   "title": "Type guard for unknown JSON",
   "failure_mode": "unknown narrowing: runtime validation of parsed JSON",
-  "starter_fails": "vitest",
-  "starter_fails_why": "fetchShipment blindly casts the JSON to Shipment, so malformed bodies render garbage instead of an 'Invalid shipment data' alert",
-  "prompt": "ShipmentCard shows a shipment loaded from http://localhost/api/shipment. The server sometimes returns malformed JSON bodies (wrong field types, an unknown status, null, missing fields) and the card currently renders them anyway. Required behaviour: in src/api.ts write and export a type guard `isShipment(value: unknown): value is Shipment` that checks the Shipment shape from src/types.ts (id is a number, carrier is a string, status is one of the three ShipmentStatus literals; extra fields are allowed). fetchShipment must read the body as `unknown`, throw `new Error(\"Invalid shipment data\")` when the guard fails, and keep throwing `new Error(`HTTP ${res.status}`)` for non-2xx responses. ShipmentCard (src/ShipmentCard.tsx) must keep rendering the carrier as a heading, 'Status: <status>', and the error message of any failure inside an element with role=\"alert\". Editable files: src/api.ts, src/ShipmentCard.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "starter_fails": "tsc",
+  "starter_fails_why": "tsc: src/api.ts does not export isShipment (the test imports it); also fetchShipment blindly casts the JSON (`as Shipment`), so malformed bodies render garbage and the no-cast hygiene test fails",
+  "prompt": "ShipmentCard shows a shipment loaded from http://localhost/api/shipment. The server sometimes returns malformed JSON bodies and the card currently renders them anyway. The project compiles with TypeScript `verbatimModuleSyntax`: imports of runtime values (such as the `SHIPMENT_STATUSES` const array in the fixed src/types.ts) must be plain imports, and imports used only as types (`Shipment`, `ShipmentStatus`) must use `import type`. Shipment (fixed src/types.ts) is { id: number; carrier: string; status: ShipmentStatus; stops: string[]; eta: number | null }, where ShipmentStatus is one of the SHIPMENT_STATUSES literals. Required behaviour: in src/api.ts write and export a type guard `isShipment(value: unknown): value is Shipment`. It returns true only for a non-null, non-array object that has all five properties present, where id and eta (when not null) are finite numbers, carrier is a string, status is one of SHIPMENT_STATUSES, and stops is an array containing only strings (empty is fine); extra properties are allowed. `eta` must be present, but null is valid. fetchShipment must read the body as `unknown`, throw `new Error(\"Invalid shipment data\")` when the guard fails, and keep throwing `new Error(`HTTP ${res.status}`)` for non-2xx responses. ShipmentCard (src/ShipmentCard.tsx) renders `Loading…` while loading; then the carrier in an <h2>, `Status: <status>`, `Stops: <stops joined with \", \">` (or `Stops: none` when empty) and `ETA: <eta> days` (or `ETA: unknown` when eta is null). Any failure is shown as the error message inside an element with role=\"alert\"; the rejection reason is `unknown`, so use the message only when it is an `Error` instance (via instanceof) and otherwise show `Unknown error`. Narrow with typeof, `in`, Array.isArray and similar checks only: type assertions (`as` casts, including `as const`, and angle-bracket casts), `any`, @ts-ignore and @ts-expect-error are forbidden in the editable files, and a test scans their full text (comments included) for them, so avoid the word `as` followed by another word even in comments. Editable files: src/api.ts, src/ShipmentCard.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
   "editable": [
     "src/api.ts",
     "src/ShipmentCard.tsx"
@@ -14,5 +14,8 @@
     "src/ShipmentCard.test.tsx",
     "src/mocks/server.ts"
   ],
-  "target_tokens": 500
+  "target_tokens": 700,
+  "tsconfig_extra": {
+    "verbatimModuleSyntax": true
+  }
 }

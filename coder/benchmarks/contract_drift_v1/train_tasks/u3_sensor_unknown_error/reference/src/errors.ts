@@ -3,7 +3,7 @@ export interface ErrorInfo {
   message: string;
 }
 
-/** Turn anything that can be caught (an unknown value) into a status and a message. */
+/** Turn a caught unknown value into a status and a message. */
 export function describeError(err: unknown): ErrorInfo {
   if (typeof err === "string") return { status: null, message: err };
   if (typeof err === "object" && err !== null) {

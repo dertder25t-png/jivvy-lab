@@ -1,3 +1,4 @@
+import { DEFAULT_PLAN } from "./types";
 import type { Action, PlanChange, State } from "./types";
 
 export function applyChange(state: State, change: PlanChange): State {
@@ -18,6 +19,6 @@ export function applyChange(state: State, change: PlanChange): State {
 export function reducer(state: State, action: Action): State {
   switch (action.type) {
     case "loaded":
-      return action.changes.reduce(applyChange, { ...state, changes: action.changes, plan: "free", status: "active", resumeOn: null });
+      return action.changes.reduce(applyChange, { ...state, changes: action.changes, plan: DEFAULT_PLAN, status: "active", resumeOn: null });
   }
 }

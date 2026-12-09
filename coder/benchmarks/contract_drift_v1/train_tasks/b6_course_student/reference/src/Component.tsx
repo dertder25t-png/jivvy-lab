@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
 import { lookupCourse, submitEnrollment } from "./api";
+import { WaitlistError } from "./errors";
 import { validateCourseCode, validateStudentId } from "./types";
 
 export function EnrollForm() {
@@ -13,31 +14,36 @@ export function EnrollForm() {
     e.preventDefault();
     setError(null);
     setDone(null);
-    const studentId = validateStudentId(student);
-    if (!studentId.ok) {
-      setError(studentId.error);
-      return;
+    try {
+      const studentId = validateStudentId(student);
+      if (!studentId.ok) {
+        setError(studentId.error);
+        return;
+      }
+      const courseCode = validateCourseCode(course);
+      if (!courseCode.ok) {
+        setError(courseCode.error);
+        return;
+      }
+      const info = await lookupCourse(courseCode.value);
+      if (!info.ok) {
+        setError(info.error);
+        return;
+      }
+      if (info.value.seatsLeft === 0) {
+        setError(`Course ${courseCode.value} is full`);
+        return;
+      }
+      const receipt = await submitEnrollment({ studentId: studentId.value, courseCode: courseCode.value });
+      if (!receipt.ok) {
+        setError(receipt.error);
+        return;
+      }
+      setDone(`Enrolled in ${info.value.title}: ${receipt.value.enrollmentId}`);
+    } catch (err: unknown) {
+      if (err instanceof WaitlistError) setError(`You are number ${err.position} on the waitlist`);
+      else setError("Something went wrong");
     }
-    const courseCode = validateCourseCode(course);
-    if (!courseCode.ok) {
-      setError(courseCode.error);
-      return;
-    }
-    const info = await lookupCourse(courseCode.value);
-    if (!info.ok) {
-      setError(info.error);
-      return;
-    }
-    if (info.value.seatsLeft === 0) {
-      setError(`Course ${courseCode.value} is full`);
-      return;
-    }
-    const receipt = await submitEnrollment({ studentId: studentId.value, courseCode: courseCode.value });
-    if (!receipt.ok) {
-      setError(receipt.error);
-      return;
-    }
-    setDone(`Enrolled in ${info.value.title}: ${receipt.value.enrollmentId}`);
   }
 
   return (

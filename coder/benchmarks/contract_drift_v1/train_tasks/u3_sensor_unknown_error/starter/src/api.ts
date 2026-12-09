@@ -1,16 +1,11 @@
 import { HttpError } from "./types";
-import type { Reading } from "./types";
 
 /**
- * Rejects with: HttpError (non-2xx; message = response text), a plain string
- * ("Malformed reading") for a bad body, or whatever fetch throws (network failure).
+ * Resolves with the raw (unvalidated) JSON body. Rejects with an HttpError for a
+ * non-2xx response (message = response text), or with whatever fetch throws.
  */
-export async function fetchReading(): Promise<Reading> {
+export async function fetchReadingRaw(): Promise<unknown> {
   const res = await fetch("http://localhost/api/reading");
   if (!res.ok) throw new HttpError(res.status, await res.text());
-  const data: unknown = await res.json();
-  if (typeof data !== "object" || data === null || !("celsius" in data) || typeof data.celsius !== "number") {
-    throw "Malformed reading";
-  }
-  return data as Reading;
+  return res.json();
 }

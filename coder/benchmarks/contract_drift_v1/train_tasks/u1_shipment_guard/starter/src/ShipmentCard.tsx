@@ -16,6 +16,8 @@ export function ShipmentCard() {
     <section>
       <h2>{shipment.carrier}</h2>
       <p>Status: {shipment.status}</p>
+      <p>Stops: {shipment.stops.length === 0 ? "none" : shipment.stops.join(", ")}</p>
+      <p>ETA: {shipment.eta === null ? "unknown" : `${shipment.eta} days`}</p>
     </section>
   );
 }

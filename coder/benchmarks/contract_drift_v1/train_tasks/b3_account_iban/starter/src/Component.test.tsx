@@ -1,6 +1,7 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { OpenAccountForm } from "./Component";
 import { server } from "./mocks/server";
@@ -75,5 +76,77 @@ describe("OpenAccountForm", () => {
     server.use(http.get("http://localhost/api/accounts", () => new HttpResponse(null, { status: 500 })));
     await fill("DE89370400440532013000", "business");
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not list accounts (500)");
+  });
+});
+
+describe("response boundaries", () => {
+  it("shows the existing account for a duplicate_iban conflict", async () => {
+    const calls = mockApi();
+    server.use(
+      http.post("http://localhost/api/accounts", () =>
+        HttpResponse.json({ code: "duplicate_iban", accountId: "acc_42" }, { status: 409 }),
+      ),
+    );
+    await fill("DE89370400440532013000", "checking");
+    expect(await screen.findByRole("alert")).toHaveTextContent("IBAN already registered as acc_42");
+    expect(calls.lists).toEqual([]);
+  });
+
+  it.each([
+    ["another code", { code: "frozen", accountId: "acc_42" }],
+    ["a non-string accountId", { code: "duplicate_iban", accountId: 42 }],
+    ["a missing accountId", { code: "duplicate_iban" }],
+    ["a plain string body", "conflict"],
+  ])("treats a 409 with %s as a generic failure", async (_name, body) => {
+    mockApi();
+    server.use(http.post("http://localhost/api/accounts", () => HttpResponse.json(body, { status: 409 })));
+    await fill("DE89370400440532013000", "checking");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not open account (409)");
+  });
+
+  it("treats a 409 with a non-JSON body as a generic failure", async () => {
+    mockApi();
+    server.use(http.post("http://localhost/api/accounts", () => new HttpResponse("nope", { status: 409 })));
+    await fill("DE89370400440532013000", "checking");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not open account (409)");
+  });
+
+  it.each([{}, { accountId: "acc_1" }, { accountId: 1, iban: "GB82WEST12345698765432" }, { accountId: "acc_1", iban: "nope" }, null])(
+    "rejects the malformed opened account %j",
+    async (body) => {
+      const calls = mockApi();
+      server.use(http.post("http://localhost/api/accounts", () => HttpResponse.json(body)));
+      await fill("DE89370400440532013000", "checking");
+      expect(await screen.findByRole("alert")).toHaveTextContent("Malformed account response");
+      expect(calls.lists).toEqual([]);
+    },
+  );
+
+  it.each([
+    [{ accountId: "acc_1", iban: "DE89370400440532013000" }],
+    ["nope"],
+    [[{ accountId: "acc_1", iban: "DE89370400440532013000" }, { accountId: "acc_2" }]],
+    [[null]],
+  ])("rejects the malformed account list %j", async (body) => {
+    mockApi();
+    server.use(http.get("http://localhost/api/accounts", () => HttpResponse.json(body)));
+    await fill("DE89370400440532013000", "checking");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Malformed account list");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+});
+
+describe("source hygiene", () => {
+  it("uses no type assertions, any or ts-ignore in editable files", () => {
+    for (const f of ["src/api.ts", "src/Component.tsx"]) {
+      const code = readFileSync(f, "utf8")
+        .split("\n")
+        .filter((l) => !/^\s*(import|export)\b.*\bfrom\b/.test(l))
+        .join("\n");
+      expect(code, f).not.toMatch(/\bas\s+(const\b|[A-Za-z_{[(])/);
+      expect(code, f).not.toMatch(/<[A-Z][A-Za-z]*>\s*\w/);
+      expect(code, f).not.toMatch(/\bany\b/);
+      expect(code, f).not.toMatch(/@ts-(ignore|expect-error|nocheck)/);
+    }
   });
 });

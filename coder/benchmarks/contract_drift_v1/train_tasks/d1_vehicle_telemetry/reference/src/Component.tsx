@@ -1,4 +1,6 @@
-import { useEffect, useReducer } from "react";
+import { useEffect, useReducer, useState } from "react";
+import { TelemetryAuthError } from "./errors";
+import { parseEvents, readVehicleId } from "./parse";
 import { reducer } from "./reducer";
 import { initialState } from "./types";
 import type { TelemetryEvent } from "./types";
@@ -20,14 +22,27 @@ function describe(e: TelemetryEvent): string {
 
 export function TelemetryFeed() {
   const [state, dispatch] = useReducer(reducer, initialState);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
-    fetch("http://localhost/api/telemetry")
-      .then((res) => res.json())
-      .then((events: TelemetryEvent[]) => {
-        if (active) dispatch({ type: "loaded", events });
-      });
+    async function load() {
+      try {
+        const res = await fetch("http://localhost/api/telemetry");
+        if (res.status === 401) {
+          const body: unknown = await res.json();
+          throw new TelemetryAuthError(readVehicleId(body));
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const body: unknown = await res.json();
+        if (active) dispatch({ type: "loaded", events: parseEvents(body) });
+      } catch (err: unknown) {
+        if (!active) return;
+        if (err instanceof TelemetryAuthError) setError(`Sign in required for vehicle ${err.vehicleId}`);
+        else setError("Telemetry unavailable");
+      }
+    }
+    void load();
     return () => {
       active = false;
     };
@@ -35,6 +50,7 @@ export function TelemetryFeed() {
 
   return (
     <section>
+      {error !== null && <p role="alert">{error}</p>}
       <p>Alerts: {state.alerts}</p>
       <ul>
         {state.events.map((e) => (

@@ -1,3 +1,10 @@
+export const COMMAND_TYPES = ["play", "pause", "seek", "setVolume", "setSpeed"] as const;
+
+export type CommandType = (typeof COMMAND_TYPES)[number];
+
+export const SPEED_MIN = 0.5;
+export const SPEED_MAX = 2;
+
 export type Command =
   | { type: "play"; trackId: string }
   | { type: "pause" }

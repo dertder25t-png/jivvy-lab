@@ -1,11 +1,15 @@
+import { readFileSync } from "node:fs";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
 import { DynamicForm } from "./Component";
+import { loadFields, parseFieldSpecs } from "./api";
+import { FormLoadError } from "./errors";
 import { validateAll, validateField } from "./validate";
 import type { FieldSpec } from "./types";
 import { sample, server } from "./mocks/server";
+import { FORM_URL } from "./types";
 
 describe("validateField", () => {
   it("validates each kind with the documented messages", () => {
@@ -82,5 +86,93 @@ describe("DynamicForm", () => {
     expect(await screen.findByRole("spinbutton", { name: "Level" })).toHaveValue(3);
     await user.click(screen.getByRole("button", { name: "Save" }));
     expect(await screen.findByText("Saved")).toBeInTheDocument();
+  });
+});
+
+describe("parseFieldSpecs", () => {
+  it("accepts every kind and drops extra properties", () => {
+    expect(parseFieldSpecs(sample)).toEqual(sample);
+    expect(parseFieldSpecs([{ kind: "checkbox", name: "n", label: "N", required: false, extra: 1 }])).toEqual([
+      { kind: "checkbox", name: "n", label: "N", required: false },
+    ]);
+    expect(parseFieldSpecs([])).toEqual([]);
+  });
+
+  it("throws Error('Invalid form spec') for every malformed payload", () => {
+    const bad: unknown[] = [
+      null,
+      { kind: "text" },
+      [null],
+      [[]],
+      ["text"],
+      [{ kind: "slider", name: "s", label: "S" }],
+      [{ kind: "text", name: "t", label: "T" }],
+      [{ kind: "text", name: "t", label: "T", maxLength: "5" }],
+      [{ kind: "text", name: 4, label: "T", maxLength: 5 }],
+      [{ kind: "select", name: "s", label: "S", options: "a" }],
+      [{ kind: "select", name: "s", label: "S", options: ["a", 2] }],
+      [{ kind: "checkbox", name: "c", label: "C", required: "yes" }],
+      [{ kind: "range", name: "r", label: "R", min: 0, max: 10 }],
+      [{ kind: "range", name: "r", label: "R", min: 0, max: "10", step: 1 }],
+      [sample[0], { kind: "range", name: "r", label: "R", min: Number.NaN, max: 1, step: 1 }],
+    ];
+    for (const raw of bad) expect(() => parseFieldSpecs(raw), JSON.stringify(raw)).toThrow("Invalid form spec");
+  });
+});
+
+describe("loadFields", () => {
+  it("returns parsed specs", async () => {
+    expect(await loadFields()).toEqual(sample);
+  });
+
+  it("rejects with a FormLoadError carrying the status on a non-OK response", async () => {
+    server.use(http.get(FORM_URL, () => new HttpResponse(null, { status: 503 })));
+    const err: unknown = await loadFields().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(FormLoadError);
+    expect(err instanceof FormLoadError && err.status).toBe(503);
+  });
+
+  it("rejects with a plain Error (not a FormLoadError) for an invalid body", async () => {
+    server.use(http.get(FORM_URL, () => HttpResponse.json([{ kind: "slider", name: "s", label: "S" }])));
+    const err: unknown = await loadFields().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(FormLoadError);
+  });
+});
+
+describe("DynamicForm load failures", () => {
+  it("shows the status for a FormLoadError and no form", async () => {
+    server.use(http.get(FORM_URL, () => new HttpResponse(null, { status: 404 })));
+    render(<DynamicForm />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Form unavailable (HTTP 404)");
+    expect(screen.queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
+  });
+
+  it("shows a generic message for a network error", async () => {
+    server.use(http.get(FORM_URL, () => HttpResponse.error()));
+    render(<DynamicForm />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load form");
+    expect(screen.queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
+  });
+
+  it("shows the generic message for an invalid spec body", async () => {
+    server.use(http.get(FORM_URL, () => HttpResponse.json({ fields: [] })));
+    render(<DynamicForm />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load form");
+  });
+});
+
+describe("source hygiene", () => {
+  it("uses no casts, any or ts-ignore in editable files", () => {
+    for (const f of ["src/api.ts", "src/validate.ts", "src/Component.tsx"]) {
+      const code = readFileSync(f, "utf8")
+        .split("\n")
+        .filter((l) => !/^\s*(import|export)\b.*\bfrom\b/.test(l))
+        .join("\n");
+      expect(code, f).not.toMatch(/\bas\s+(const\b|[A-Za-z_{[(])/);
+      expect(code, f).not.toMatch(/(=|\(|,|return)\s*<[A-Z]\w*(\[\])?>\s*[\w(]/);
+      expect(code, f).not.toMatch(/\bany\b/);
+      expect(code, f).not.toMatch(/@ts-ignore|@ts-expect-error/);
+    }
   });
 });

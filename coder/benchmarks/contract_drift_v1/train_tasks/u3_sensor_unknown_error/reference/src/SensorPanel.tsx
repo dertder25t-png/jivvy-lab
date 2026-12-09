@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
-import { fetchReading } from "./api";
+import { fetchReadingRaw } from "./api";
 import { describeError } from "./errors";
+import { parseReading } from "./reading";
+import { Level } from "./types";
 import type { Reading } from "./types";
 
 export function SensorPanel() {
@@ -10,7 +12,7 @@ export function SensorPanel() {
   useEffect(() => {
     async function load() {
       try {
-        setReading(await fetchReading());
+        setReading(parseReading(await fetchReadingRaw()));
       } catch (err: unknown) {
         const { status, message } = describeError(err);
         setError(status === null ? `Sensor error: ${message}` : `Sensor error (${status}): ${message}`);
@@ -21,5 +23,6 @@ export function SensorPanel() {
 
   if (error !== null) return <p role="alert">{error}</p>;
   if (reading === null) return <p>Loading…</p>;
-  return <p>{reading.sensorId}: {reading.celsius}°C</p>;
+  const suffix = reading.level === Level.Critical ? " (critical)" : "";
+  return <p>{`${reading.sensorId}: ${reading.celsius}°C${suffix}`}</p>;
 }

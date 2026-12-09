@@ -2,8 +2,9 @@
   "id": "d3_chat_message_kinds",
   "title": "Add a poll message kind to lookup tables",
   "failure_mode": "record_lookup_drift",
-  "prompt": "The ChatMessage union in src/types.ts gained a `poll` kind ({ id, question, options }). The project no longer type-checks and polls do not appear in the filter bar or the list. In src/helper.ts: kindLabels is a Record<MessageKind, string> (poll label \"Poll\"), kindOrder lists the kinds in display order (text, image, file, poll), countByKind returns a count per kind (zero when none), previewOf returns `Poll: <question> (<n> options)` for polls. In src/Component.tsx the filter bar shows `All (<total>)` then one button per kind in kindOrder named `<label> (<count>)`; each message shows its preview plus a kind-specific body, and a poll body is a list labelled `Options for <id>` containing one item per option. Keep the exhaustive-switch style. Editable files: src/helper.ts, src/Component.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "prompt": "MessageLog shows chat messages from http://localhost/api/messages. The ChatMessage union in src/types.ts gained a `poll` kind ({ id, question, options }); MESSAGE_KINDS and PREVIEW_LIMIT (24) are runtime constants exported from src/types.ts. The project no longer type-checks and polls do not appear in the filter bar or the list. (1) In src/helper.ts: kindLabels is a Record<MessageKind, string> (labels Text, Image, File, Poll), kindOrder lists the kinds in display order (text, image, file, poll), countByKind returns a count per kind (zero when none), previewOf returns the text for text messages (when the text is longer than PREVIEW_LIMIT characters it is cut to its first PREVIEW_LIMIT characters followed by the single character \\u2026; text of exactly PREVIEW_LIMIT characters is unchanged), `Image: <alt>` for images, `<name> (<sizeKb> KB)` for files, and `Poll: <question> (<n> options)` for polls (always the word `options`). In src/Component.tsx the filter bar shows `All (<total>)` then one button per kind in kindOrder named `<label> (<count>)`; each message shows its preview plus a kind-specific body (image: <img> with src and alt; file: link `Download <name>`; poll: a list labelled `Options for <id>` containing one item per option). Keep the exhaustive-switch style (`never` check). (2) Untrusted payload: the response JSON must be treated as `unknown`. src/parse.ts must export `parseMessages(raw: unknown): ChatMessage[]`, which returns [] unless raw is an array, and otherwise keeps (in order) only valid messages and silently drops the rest: a non-array object with a string `id` and kind \"text\" (string text), \"image\" (string alt and url), \"file\" (string name, finite number sizeKb) or \"poll\" (string question and an `options` array containing only strings; an empty array is fine); unknown extra properties are dropped. MessageLog must show/count only the parsed messages. The project compiles with TypeScript `verbatimModuleSyntax`: use plain imports for runtime values (consts such as PREVIEW_LIMIT, MESSAGE_KINDS and your own functions) and `import type` for types only. Type assertions (`as` casts, including `as const`, and angle-bracket casts), `any` and @ts-ignore are forbidden in the editable files (a test checks this); narrow `unknown` with typeof / `in` / Array.isArray only. Editable files: src/parse.ts, src/helper.ts, src/Component.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
   "editable": [
+    "src/parse.ts",
     "src/helper.ts",
     "src/Component.tsx"
   ],
@@ -13,6 +14,9 @@
     "src/types.ts"
   ],
   "starter_fails": "both",
-  "starter_fails_why": "tsc: Record<MessageKind,...> missing poll in kindLabels/counts and never-check fails in helper.ts and Component.tsx; vitest: kindOrder lacks poll",
-  "target_tokens": 1000
+  "starter_fails_why": "tsc: Record<MessageKind,...> missing poll in kindLabels/counts and never-check fails in helper.ts and Component.tsx; vitest: kindOrder lacks poll, no truncation, parseMessages stub",
+  "target_tokens": 1550,
+  "tsconfig_extra": {
+    "verbatimModuleSyntax": true
+  }
 }

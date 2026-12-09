@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
 import { checkAvailability, createBooking } from "./api";
+import { RoomFullError } from "./errors";
 import { parseRoomId } from "./types";
 
 export function BookingForm() {
@@ -32,8 +33,14 @@ export function BookingForm() {
       }
       const confirmation = await createBooking({ roomId, nights: Number(nights), guest: guestName });
       setDone(`Booked ${roomId}: ${confirmation.reference}`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Something went wrong");
+    } catch (err: unknown) {
+      if (err instanceof RoomFullError) {
+        setError(`Room is full: waitlist position ${err.waitlistPosition}`);
+      } else if (err instanceof Error) {
+        setError(err.message);
+      } else {
+        setError("Something went wrong");
+      }
     }
   }
 

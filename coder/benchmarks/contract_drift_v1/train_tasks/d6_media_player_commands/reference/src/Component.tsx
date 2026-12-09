@@ -1,5 +1,5 @@
-import { useEffect, useReducer } from "react";
-import { describeCommand } from "./helpers";
+import { useEffect, useReducer, useState } from "react";
+import { describeCommand, parseCommands } from "./helpers";
 import { reducer } from "./reducer";
 import { initialState } from "./types";
 import type { Command } from "./types";
@@ -22,13 +22,17 @@ function groupOf(c: Command): "transport" | "settings" {
 
 export function PlayerPanel() {
   const [state, dispatch] = useReducer(reducer, initialState);
+  const [invalid, setInvalid] = useState(0);
 
   useEffect(() => {
     let active = true;
     fetch("http://localhost/api/commands")
       .then((res) => res.json())
-      .then((commands: Command[]) => {
-        if (active) dispatch({ type: "loaded", commands });
+      .then((raw: unknown) => {
+        if (!active) return;
+        const parsed = parseCommands(raw);
+        setInvalid(parsed.invalid);
+        dispatch({ type: "loaded", commands: parsed.commands });
       });
     return () => {
       active = false;
@@ -42,6 +46,7 @@ export function PlayerPanel() {
       <p>{`Position: ${state.positionSec}s`}</p>
       <p>{`Volume: ${state.volume}%`}</p>
       <p>{`Speed: ${state.speed}x`}</p>
+      {invalid > 0 && <p>{`Invalid commands: ${invalid}`}</p>}
       <ul>
         {state.history.map((c, i) => (
           <li key={i}>{`${groupOf(c)}: ${describeCommand(c)}`}</li>

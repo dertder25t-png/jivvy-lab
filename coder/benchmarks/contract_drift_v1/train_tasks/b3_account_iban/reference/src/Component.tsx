@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
 import { fetchAccountsByKind, openAccount } from "./api";
+import { DuplicateIbanError } from "./errors";
 import { parseAccountKind, parseIban } from "./types";
 
 export function OpenAccountForm() {
@@ -28,8 +29,14 @@ export function OpenAccountForm() {
       const opened = await openAccount({ iban: parsedIban, kind: parsedKind, nickname: nickname.trim() });
       const same = await fetchAccountsByKind(parsedKind);
       setDone(`Opened ${opened.accountId} (${same.length} ${parsedKind} total)`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Something went wrong");
+    } catch (err: unknown) {
+      if (err instanceof DuplicateIbanError) {
+        setError(`IBAN already registered as ${err.existingAccountId}`);
+      } else if (err instanceof Error) {
+        setError(err.message);
+      } else {
+        setError("Something went wrong");
+      }
     }
   }
 

@@ -7,7 +7,7 @@ export function ShipmentCard() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    fetchShipment().then(setShipment, (e: Error) => setError(e.message));
+    fetchShipment().then(setShipment, (e: unknown) => setError(e instanceof Error ? e.message : "Unknown error"));
   }, []);
 
   if (error !== null) return <p role="alert">{error}</p>;
@@ -16,6 +16,8 @@ export function ShipmentCard() {
     <section>
       <h2>{shipment.carrier}</h2>
       <p>Status: {shipment.status}</p>
+      <p>Stops: {shipment.stops.length === 0 ? "none" : shipment.stops.join(", ")}</p>
+      <p>ETA: {shipment.eta === null ? "unknown" : `${shipment.eta} days`}</p>
     </section>
   );
 }

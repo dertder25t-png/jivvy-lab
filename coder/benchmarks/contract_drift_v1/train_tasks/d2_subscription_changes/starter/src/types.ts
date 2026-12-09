@@ -15,4 +15,6 @@ export interface State {
 
 export type Action = { type: "loaded"; changes: PlanChange[] };
 
-export const initialState: State = { changes: [], plan: "free", status: "active", resumeOn: null };
+export const DEFAULT_PLAN = "free";
+
+export const initialState: State = { changes: [], plan: DEFAULT_PLAN, status: "active", resumeOn: null };

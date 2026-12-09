@@ -1,8 +1,9 @@
+import { readFileSync } from "node:fs";
 import { render, screen } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
 import { PlayerPanel } from "./Component";
-import { describeCommand } from "./helpers";
+import { describeCommand, parseCommands } from "./helpers";
 import { reducer } from "./reducer";
 import { initialState } from "./types";
 import type { Command } from "./types";
@@ -75,5 +76,79 @@ describe("PlayerPanel", () => {
     expect(screen.getByText("Track: none")).toBeInTheDocument();
     expect(screen.getByText("Status: paused")).toBeInTheDocument();
     expect(screen.getByText("transport: Pause")).toBeInTheDocument();
+  });
+});
+
+describe("parseCommands", () => {
+  it("accepts every valid command shape", () => {
+    expect(parseCommands(sample)).toEqual({ commands: sample, invalid: 0 });
+    expect(parseCommands([{ type: "pause", extra: 1 }])).toEqual({ commands: [{ type: "pause" }], invalid: 0 });
+    expect(parseCommands([])).toEqual({ commands: [], invalid: 0 });
+  });
+
+  it("drops and counts invalid entries, keeping order of the valid ones", () => {
+    const raw: unknown[] = [
+      { type: "play", trackId: "a" },
+      { type: "play" },
+      { type: "play", trackId: 5 },
+      { type: "seek", toSec: "9" },
+      { type: "seek", toSec: Number.NaN },
+      { type: "setVolume", level: Number.POSITIVE_INFINITY },
+      { type: "setSpeed" },
+      { type: "dance" },
+      { type: 7 },
+      null,
+      "pause",
+      [],
+      { type: "setSpeed", rate: 1.5 },
+    ];
+    expect(parseCommands(raw)).toEqual({
+      commands: [
+        { type: "play", trackId: "a" },
+        { type: "setSpeed", rate: 1.5 },
+      ],
+      invalid: 11,
+    });
+  });
+
+  it("treats a non-array payload as one invalid entry", () => {
+    expect(parseCommands(null)).toEqual({ commands: [], invalid: 1 });
+    expect(parseCommands({ type: "pause" })).toEqual({ commands: [], invalid: 1 });
+  });
+});
+
+describe("PlayerPanel with a messy payload", () => {
+  it("applies the valid commands and reports the invalid count", async () => {
+    server.use(
+      http.get("http://localhost/api/commands", () =>
+        HttpResponse.json([{ type: "play", trackId: "z" }, { type: "seek", toSec: "x" }, { type: "dance" }, null, { type: "setSpeed", rate: 9 }]),
+      ),
+    );
+    render(<PlayerPanel />);
+    expect(await screen.findByText("Track: z")).toBeInTheDocument();
+    expect(screen.getByText("Invalid commands: 3")).toBeInTheDocument();
+    expect(screen.getByText("Speed: 2x")).toBeInTheDocument();
+    expect(screen.getAllByRole("listitem")).toHaveLength(2);
+  });
+
+  it("shows no invalid line for a clean payload", async () => {
+    render(<PlayerPanel />);
+    expect(await screen.findByText("Track: t1")).toBeInTheDocument();
+    expect(screen.queryByText(/Invalid commands/)).not.toBeInTheDocument();
+  });
+});
+
+describe("source hygiene", () => {
+  it("uses no casts, any or ts-ignore in editable files", () => {
+    for (const f of ["src/reducer.ts", "src/helpers.ts", "src/Component.tsx"]) {
+      const code = readFileSync(f, "utf8")
+        .split("\n")
+        .filter((l) => !/^\s*(import|export)\b.*\bfrom\b/.test(l))
+        .join("\n");
+      expect(code, f).not.toMatch(/\bas\s+(const\b|[A-Za-z_{[(])/);
+      expect(code, f).not.toMatch(/(=|\(|,|return)\s*<[A-Z]\w*(\[\])?>\s*[\w(]/);
+      expect(code, f).not.toMatch(/\bany\b/);
+      expect(code, f).not.toMatch(/@ts-ignore|@ts-expect-error/);
+    }
   });
 });

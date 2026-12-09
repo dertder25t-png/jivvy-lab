@@ -1,6 +1,7 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { BookingForm } from "./Component";
 import { server } from "./mocks/server";
@@ -77,5 +78,67 @@ describe("BookingForm", () => {
     server.use(http.post("http://localhost/api/bookings", () => new HttpResponse(null, { status: 409 })));
     await fill("R101-A", "Ada");
     expect(await screen.findByRole("alert")).toHaveTextContent("Booking failed (409)");
+  });
+});
+
+describe("response boundaries", () => {
+  it("shows the waitlist message for a room_full conflict", async () => {
+    mockApi(true);
+    server.use(
+      http.post("http://localhost/api/bookings", () => HttpResponse.json({ code: "room_full", waitlist: 3 }, { status: 409 })),
+    );
+    await fill("R101-A", "Ada");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Room is full: waitlist position 3");
+  });
+
+  it.each([
+    ["another code", { code: "overlap", waitlist: 3 }],
+    ["a non-numeric waitlist", { code: "room_full", waitlist: "3" }],
+    ["a missing waitlist", { code: "room_full" }],
+    ["a plain string body", "conflict"],
+  ])("treats a 409 with %s as a generic failure", async (_name, body) => {
+    mockApi(true);
+    server.use(http.post("http://localhost/api/bookings", () => HttpResponse.json(body, { status: 409 })));
+    await fill("R101-A", "Ada");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Booking failed (409)");
+  });
+
+  it("treats a 409 with a non-JSON body as a generic failure", async () => {
+    mockApi(true);
+    server.use(http.post("http://localhost/api/bookings", () => new HttpResponse("nope", { status: 409 })));
+    await fill("R101-A", "Ada");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Booking failed (409)");
+  });
+
+  it.each([{}, { reference: 12 }, null, ["BK-1"]])("rejects the malformed booking response %j", async (body) => {
+    mockApi(true);
+    server.use(http.post("http://localhost/api/bookings", () => HttpResponse.json(body)));
+    await fill("R101-A", "Ada");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Malformed booking response");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it.each([{}, { available: "yes" }, null])("rejects the malformed availability response %j", async (body) => {
+    const calls = mockApi(true);
+    server.use(http.get("http://localhost/api/rooms/:id/availability", () => HttpResponse.json(body)));
+    await fill("R101-A", "Ada");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Malformed availability response");
+    expect(calls.bookings).toEqual([]);
+  });
+});
+
+describe("source hygiene", () => {
+  it("uses no type assertions, any or ts-ignore in editable files", () => {
+    for (const f of ["src/api.ts", "src/Component.tsx"]) {
+      const code = readFileSync(f, "utf8")
+        .split("\n")
+        .filter((l) => !/^\s*(import|export)\b.*\bfrom\b/.test(l))
+        .join("\n");
+      expect(code, f).not.toMatch(/\bas\s+(const\b|[A-Za-z_{[(])/);
+      expect(code, f).not.toMatch(/<[A-Z][A-Za-z]*>\s*\w/);
+      expect(code, f).not.toMatch(/\bany\b/);
+      expect(code, f).not.toMatch(/@ts-(ignore|expect-error|nocheck)/);
+    }
   });
 });

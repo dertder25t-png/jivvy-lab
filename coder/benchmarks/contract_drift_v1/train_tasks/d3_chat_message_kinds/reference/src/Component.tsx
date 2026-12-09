@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { parseMessages } from "./parse";
 import { countByKind, kindLabels, kindOrder, previewOf } from "./helper";
 import type { ChatMessage, MessageKind } from "./types";
 
@@ -33,8 +34,8 @@ export function MessageLog() {
     let active = true;
     fetch("http://localhost/api/messages")
       .then((res) => res.json())
-      .then((items: ChatMessage[]) => {
-        if (active) setMessages(items);
+      .then((body: unknown) => {
+        if (active) setMessages(parseMessages(body));
       });
     return () => {
       active = false;
