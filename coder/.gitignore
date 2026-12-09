@@ -19,3 +19,6 @@ logs/
 data/frozen*/
 data/final_exam/
 data/adapters/qlora_smoke/
+
+# LoRA weights (never commit)
+benchmarks/contract_drift_v1/adapters/
