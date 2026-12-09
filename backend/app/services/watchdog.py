@@ -60,6 +60,19 @@ def record_watchdog_event(
     return True
 
 
+CPU_TEMP_WINDOW_S = float(os.environ.get("JIVVY_CPU_TEMP_WINDOW_S", "45"))
+CPU_TEMP_MIN_SPAN_S = float(os.environ.get("JIVVY_CPU_TEMP_MIN_SPAN_S", "25"))
+_CPU_TEMP_HISTORY: deque[tuple[float, float]] = deque(maxlen=64)
+
+
+def cpu_temp_sustained() -> float | None:
+    """Coolest CPU reading over the recent window (None until the watchdog has enough samples)."""
+    h = [x for x in _CPU_TEMP_HISTORY if time.time() - x[0] <= CPU_TEMP_WINDOW_S]
+    if len(h) >= 2 and h[-1][0] - h[0][0] >= CPU_TEMP_MIN_SPAN_S:
+        return min(t for _, t in h)
+    return None
+
+
 def run_watchdog_check() -> dict[str, Any]:
     """Deterministic hardware & experiment health check with zero cloud token usage."""
     _guard_stamp("thermal", "checked")
@@ -68,7 +81,15 @@ def run_watchdog_check() -> dict[str, Any]:
     egpu = snap["egpu"]
     actions: list[str] = []
 
-    cpu_temp = max((temps.get("coretemp", 0.0), temps.get("k10temp", 0.0), temps.get("acpitz", 0.0)))
+    cpu_now = max((temps.get("coretemp", 0.0), temps.get("k10temp", 0.0), temps.get("acpitz", 0.0)))
+    # Laptop CPUs briefly touch ~100C on turbo bursts by design. Judge the *sustained* temperature:
+    # the coolest reading over the last ~45 s, so a one-sample spike can't alert or pause experiments.
+    now_t = time.time()
+    _CPU_TEMP_HISTORY.append((now_t, cpu_now))
+    while _CPU_TEMP_HISTORY and now_t - _CPU_TEMP_HISTORY[0][0] > CPU_TEMP_WINDOW_S:
+        _CPU_TEMP_HISTORY.popleft()
+    sustained = len(_CPU_TEMP_HISTORY) >= 2 and now_t - _CPU_TEMP_HISTORY[0][0] >= CPU_TEMP_MIN_SPAN_S
+    cpu_temp = min(t for _, t in _CPU_TEMP_HISTORY) if sustained else min(cpu_now, 88.0)
     gpu_temp = temps.get("amdgpu", 0.0)
     # Judge each GPU sensor against its OWN rated limit (VRAM is rated ~108C, junction ~110C,
     # edge ~100C). Comparing the hottest sensor to one fixed number caused false alarms/pauses.
@@ -203,7 +224,7 @@ def run_watchdog_check() -> dict[str, Any]:
                     dedupe_window_s=120,
                 )
 
-    return {"checked_at": utc_now(), "actions": actions, "cpu_temp": cpu_temp, "gpu_temp": gpu_temp}
+    return {"checked_at": utc_now(), "actions": actions, "cpu_temp": cpu_now, "cpu_temp_sustained": cpu_temp, "gpu_temp": gpu_temp}
 
 
 def _parse_iso(ts: str) -> datetime | None:

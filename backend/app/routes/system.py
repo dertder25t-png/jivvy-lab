@@ -476,11 +476,15 @@ def watchdog_status() -> dict[str, Any]:
             w = min(sensors, key=lambda g: float(g["headroom"]))
             gpu_note = f"GPU {w['sensor']} {w['temp']}C of {w['crit']}C limit"
             gpu_crit, gpu_warn = float(w["headroom"]) <= crit_m, float(w["headroom"]) <= warn_m
-        if cpu >= 98.0 or gpu_crit:
+        from ..services.watchdog import cpu_temp_sustained
+        sus = cpu_temp_sustained()
+        judged = sus if sus is not None else min(cpu, 88.0)  # brief turbo spikes don't count
+        if judged >= 98.0 or gpu_crit:
             status = "critical"
-        elif cpu >= 92.0 or gpu_warn:
+        elif judged >= 92.0 or gpu_warn:
             status = "warn"
-        return status, f"CPU {cpu}C, {gpu_note}", {"cpu_warn_c": 92, "cpu_crit_c": 98,
+        cpu_note = f"CPU {cpu}C" + (f" (sustained {sus}C)" if sus is not None and sus != cpu else "")
+        return status, f"{cpu_note}, {gpu_note}", {"cpu_warn_c": 92, "cpu_crit_c": 98,
                 "gpu_warn_headroom_c": warn_m, "gpu_crit_headroom_c": crit_m}, last_of("thermal")
 
     def g_disk():
