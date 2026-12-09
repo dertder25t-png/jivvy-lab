@@ -682,6 +682,28 @@ def _colab_stop_quiet(binp, name):
         pass
 
 
+_COLAB_SUBS = {"download", "drivemount", "edit", "exec", "help", "install", "log", "logout", "ls", "new", "pay",
+               "readme", "repl", "restart-kernel", "rm", "run", "sessions", "skill", "ssh", "status", "stop",
+               "update", "upload", "url", "usage", "version"}
+
+
+def _colab_sub(args):
+    """Return (subcommand, index). Fail closed: the subcommand must be the first positional arg.
+    A global option with a value before it (e.g. `-c cfg new`) would otherwise hide the real subcommand."""
+    paid = any(x in ("--gpu", "--tpu", "--high-mem") or x.startswith(("--gpu=", "--tpu=")) for x in args)
+    for i, x in enumerate(args):
+        if x.startswith("-"):
+            continue
+        if x in _COLAB_SUBS and all(y.startswith("-") for y in args[:i]) and not any(
+                y in ("-c", "--client-oauth-config", "--config", "--auth") for y in args[:i]):
+            return x, i
+        raise LabError("refused: put the colab subcommand first (`labctl colab new|run|stop ... --gpu X`); "
+                       f"could not safely identify the subcommand before {x!r}")
+    if paid:
+        raise LabError("refused: paid flags (--gpu/--tpu/--high-mem) given but no colab subcommand found")
+    return "", -1
+
+
 def cmd_colab(a):
     args = list(a.args)
     if args and args[0] == "--":
@@ -689,13 +711,16 @@ def cmd_colab(a):
     binp = _colab_bin()
     if not binp:
         raise LabError("colab CLI not found (~/.local/bin/colab)")
-    sub = next((x for x in args if not x.startswith("-")), "")
+    sub, sub_i = _colab_sub(args)
     if sub == "stop":
         rc = subprocess.call([binp] + args)
-        try:
-            api("POST", "/api/budgets/colab/stop", {"session": _session_name(args), "all": "--all" in args})
-        except LabError:
-            pass
+        if rc == 0:  # only forget the deadline if the VM really stopped
+            try:
+                api("POST", "/api/budgets/colab/stop", {"session": _session_name(args), "all": "--all" in args})
+            except LabError:
+                pass
+        else:
+            print(f"colab stop failed (rc={rc}); session deadline kept so the watchdog can retry", file=sys.stderr)
         return rc
     purpose = max_h = est = None
     if sub in ("new", "run"):
@@ -706,9 +731,14 @@ def cmd_colab(a):
             raise LabError(f"colab {sub} needs --purpose \"<what + expected result>\" (>=20 chars), --max-hours H and "
                            "--est-cu N (estimated compute units). Check `labctl budget` first; pick the smallest config.")
         name = _session_name(args)
+        if not name:
+            # both `colab new` and `colab run` accept -s NAME; always name the session so it gets a deadline
+            name = "jivvy-" + time.strftime("%Y%m%d-%H%M%S")
+            sub_i = _colab_sub(args)[1]
+            args = args[:sub_i + 1] + ["-s", name] + args[sub_i + 1:]
         try:
             api("POST", "/api/budgets/colab/start", {"purpose": purpose, "max_hours": max_h, "est_cu": est,
-                                                    "session": name if sub == "new" else "", "dry_run": True})
+                                                    "session": name, "dry_run": True})
         except LabError as e:
             raise LabError(f"refused: {e}")
     paid = any(x in ("--gpu", "--tpu", "--high-mem") or x.startswith(("--gpu=", "--tpu=")) for x in args)
@@ -725,7 +755,7 @@ def cmd_colab(a):
             return 1
     if sub in ("new", "run"):
         api("POST", "/api/budgets/colab/start", {"purpose": purpose, "max_hours": max_h, "est_cu": est,
-                                                "session": _session_name(args) if sub == "new" else ""})
+                                                "session": name})
     try:
         if sub == "run":
             try:

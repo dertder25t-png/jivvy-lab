@@ -1211,6 +1211,7 @@ def delegate_plan_to_claude(msg_id: int) -> dict[str, Any]:
                 "Implementation Auditor",
                 f"Audit this implementation summary and recent diff for research integrity and bugs:\n\nBuilder ({builder_agent}) output:\n{build_out[:1200]}\n\nDiff:\n{diff}",
                 include_context=False,
+                model_override={"claude": "haiku", "agy": "gemini-4-hydrogen-low", "gemini": "gemini-2.5-flash"}.get(planner_agent),
             )
             audit_out = audit_res["output"]
             with db_session() as conn:

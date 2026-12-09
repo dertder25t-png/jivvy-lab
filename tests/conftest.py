@@ -45,3 +45,16 @@ def _reset_shared_lab_state():
             conn.execute("UPDATE experiments SET status = 'cancelled' WHERE status IN ('running', 'queued', 'paused')")
     except Exception:
         pass
+
+
+@pytest.fixture(autouse=True)
+def _no_real_ai_cli():
+    """Never launch real claude/gemini/agy sessions from tests: e.g. an experiment finishing wakes the
+    chat agent, which used to start paid AI sessions that outlived the test run. Tests that need a CLI
+    patch resolve_cli/invoke themselves. Uses its own MonkeyPatch so it doesn't reorder other tests' undo."""
+    from backend.app.services import cli_bridge
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(cli_bridge, "resolve_cli", lambda name: "/nonexistent/jivvy-test-no-cli")
+    yield
+    mp.undo()

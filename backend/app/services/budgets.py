@@ -259,13 +259,19 @@ def colab_spent_today() -> float:
             bals.insert(0, prev["balance"])
         return round(sum(max(0.0, a - b) for a, b in zip(bals, bals[1:])), 3)
     except Exception:
-        return 0.0
+        # Do NOT report 0 on error (that would look like "nothing spent"). Callers fall back to the ledger estimate.
+        _log.exception("colab_spent_today failed")
+        raise
 
 
 def colab_used_today() -> float:
     """Conservative: the larger of measured spend and CU estimates reserved at session start."""
-    est = sum(float(r["amount"]) for r in _today_rows("colab"))
-    return round(max(colab_spent_today(), est), 3)
+    est = sum(float(r["amount"]) for r in _today_rows("colab"))  # if this fails too, check() fails closed
+    try:
+        spent = colab_spent_today()
+    except Exception:
+        spent = 0.0  # measured spend unavailable: the ledger estimate stands in
+    return round(max(spent, est), 3)
 
 
 # ---------------------------------------------------------------- caps
@@ -321,7 +327,8 @@ def check(kind: str, amount: float = 1) -> dict[str, Any]:
         return {"allowed": ok, "used": used, "cap": cap, "remaining": round(remaining, 3), "reason": reason}
     except Exception as exc:
         _log.exception("budget check failed")
-        return {"allowed": True, "used": 0, "cap": 0, "remaining": 0, "reason": f"check error: {exc}"}
+        return {"allowed": False, "used": 0, "cap": 0, "remaining": 0,
+                "reason": f"{kind} budget check failed ({type(exc).__name__}); refusing (fail closed)"}
 
 
 # ---------------------------------------------------------------- boost
