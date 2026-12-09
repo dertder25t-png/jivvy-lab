@@ -22,7 +22,7 @@ import {
   PlanApprovalCard,
   ToolTraceCollapsible,
 } from './chat/ActivityCards';
-import { ActivitySidebar } from './chat/ActivitySidebar';
+import { RightPanel, readRightTab, type RightTab } from './chat/RightPanel';
 import { CopyButton, MarkdownRenderer } from './chat/MarkdownRenderer';
 import { SessionSidebar } from './chat/SessionSidebar';
 import {
@@ -230,6 +230,7 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
   // Sidebar collapse state (desktop) & mobile drawer state
   const [leftOpen, setLeftOpen] = useState<boolean>(() => readBoolPref('jivvy.chat.leftOpen', true));
   const [rightOpen, setRightOpen] = useState<boolean>(() => readBoolPref('jivvy.chat.rightOpen', true));
+  const [rightTab, setRightTab] = useState<RightTab>(readRightTab);
   const [mobileDrawer, setMobileDrawer] = useState<'left' | 'right' | null>(null);
 
   // Workflow, agent, model, permission, context
@@ -1263,8 +1264,10 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
 
       {/* Desktop Right Sidebar */}
       {rightOpen && (
-        <aside className="hidden lg:block w-72 shrink-0 h-full">
-          <ActivitySidebar
+        <aside className={`hidden lg:block shrink-0 h-full ${rightTab === 'watchdogs' ? 'w-96' : 'w-72'}`}>
+          <RightPanel
+            tab={rightTab}
+            onTabChange={setRightTab}
             telemetry={telemetry}
             wsConnected={wsConnected}
             agentConfigs={agentConfigs}
@@ -1277,8 +1280,10 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
 
       {/* Mobile Right Drawer */}
       {mobileDrawer === 'right' && (
-        <aside className="fixed inset-y-0 right-0 z-50 w-80 lg:hidden">
-          <ActivitySidebar
+        <aside className="fixed inset-y-0 right-0 z-50 w-80 max-w-full lg:hidden">
+          <RightPanel
+            tab={rightTab}
+            onTabChange={setRightTab}
             telemetry={telemetry}
             wsConnected={wsConnected}
             agentConfigs={agentConfigs}

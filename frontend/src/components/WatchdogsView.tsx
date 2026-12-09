@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import type { WatchdogEvent } from '../types';
 
-type GuardStatus = 'ok' | 'warn' | 'critical' | 'disabled' | 'error';
+export type GuardStatus = 'ok' | 'warn' | 'critical' | 'disabled' | 'error';
 
 interface Guard {
   id: string;
@@ -44,7 +44,7 @@ const STATUS_STYLE: Record<GuardStatus, string> = {
   disabled: 'border-zinc-700 bg-zinc-800 text-zinc-400',
   error: 'border-red-500 bg-transparent text-red-400',
 };
-const STATUS_RANK: Record<GuardStatus, number> = { ok: 0, disabled: 0, warn: 1, error: 2, critical: 3 };
+export const STATUS_RANK: Record<GuardStatus, number> = { ok: 0, disabled: 0, warn: 1, error: 2, critical: 3 };
 const BANNER: Record<GuardStatus, string> = {
   ok: 'All guards healthy',
   disabled: 'All guards healthy',
@@ -61,6 +61,29 @@ function ago(iso: string | null | undefined, now: number): string {
   if (s < 90) return `${s}s ago`;
   if (s < 5400) return `${Math.round(s / 60)}m ago`;
   return `${Math.round(s / 3600)}h ago`;
+}
+
+export function worstStatus(guards: Array<{ status: GuardStatus }>): GuardStatus {
+  return guards.reduce<GuardStatus>((w, g) => ((STATUS_RANK[g.status] ?? 2) > STATUS_RANK[w] ? g.status : w), 'ok');
+}
+
+function Section({ title, icon, compact, children }: { title: string; icon?: React.ReactNode; compact: boolean; children: React.ReactNode }) {
+  if (!compact) {
+    return (
+      <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
+        <h3 className="flex items-center gap-2 text-sm font-medium text-zinc-200">{icon}{title}</h3>
+        {children}
+      </div>
+    );
+  }
+  return (
+    <details className="group rounded-lg border border-zinc-800 bg-zinc-900/60">
+      <summary className="flex cursor-pointer items-center gap-2 px-3 py-2 text-xs font-medium text-zinc-200">
+        {icon}{title}
+      </summary>
+      <div className="space-y-3 border-t border-zinc-800 p-3">{children}</div>
+    </details>
+  );
 }
 
 function Badge({ status }: { status: GuardStatus }) {
@@ -123,7 +146,7 @@ const LIMIT_ROWS: Array<{ key: string; label: string; unit: string; applied?: 'c
   { key: 'psi_full_kill', label: 'Pressure kill threshold (PSI full %)', unit: '%' },
 ];
 
-function SafetyLimits({ limits, onChanged }: { limits: LimitsState; onChanged: () => void }) {
+function SafetyLimits({ limits, onChanged, compact }: { limits: LimitsState; onChanged: () => void; compact: boolean }) {
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [reason, setReason] = useState('');
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -186,8 +209,7 @@ function SafetyLimits({ limits, onChanged }: { limits: LimitsState; onChanged: (
   const history = [...(local.history ?? [])].sort((a, b) => b.id - a.id);
 
   return (
-    <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
-      <h3 className="text-sm font-medium text-zinc-200">Safety limits</h3>
+    <Section title="Safety limits" compact={compact}>
       <p className="text-[11px] text-zinc-500">
         The AI agents can change these within the hard bounds shown. Bounds protect the desktop and can&apos;t be changed from here.
       </p>
@@ -199,7 +221,7 @@ function SafetyLimits({ limits, onChanged }: { limits: LimitsState; onChanged: (
           const b = local.bounds?.[r.key];
           return (
             <div key={r.key} className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded border border-zinc-800 bg-zinc-950/60 px-2.5 py-1.5 text-xs">
-              <span className="w-64 text-zinc-300">{r.label}</span>
+              <span className={`${compact ? 'w-full' : 'w-64'} text-zinc-300`}>{r.label}</span>
               <span className="font-mono text-zinc-200">{cur} {r.unit}</span>
               {r.applied && (
                 <span className={`font-mono text-[11px] ${mismatch ? 'text-amber-300' : 'text-zinc-500'}`}>
@@ -231,7 +253,7 @@ function SafetyLimits({ limits, onChanged }: { limits: LimitsState; onChanged: (
           value={reason}
           onChange={(e) => setReason(e.target.value)}
           placeholder="Reason (required)"
-          className="min-w-[16rem] flex-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200"
+          className={`${compact ? 'min-w-0' : 'min-w-[16rem]'} flex-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200`}
         />
         <button
           type="button"
@@ -292,13 +314,13 @@ function SafetyLimits({ limits, onChanged }: { limits: LimitsState; onChanged: (
           ))
         )}
       </div>
-    </div>
+    </Section>
   );
 }
 
 const fmt = (n: number | null | undefined, d = 2) => (n == null ? 'n/a' : n.toFixed(d));
 
-export function WatchdogsView() {
+export function WatchdogsView({ compact = false, onStatus }: { compact?: boolean; onStatus?: (s: GuardStatus) => void }) {
   const [data, setData] = useState<WatchdogStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -309,6 +331,8 @@ export function WatchdogsView() {
   const [hideResolved, setHideResolved] = useState(false);
   const [hist, setHist] = useState<Array<{ avail: number; cg: number | null }>>([]);
   const busy = useRef(false);
+  const onStatusRef = useRef(onStatus);
+  onStatusRef.current = onStatus;
 
   const load = useCallback(async () => {
     if (busy.current) return;
@@ -316,6 +340,7 @@ export function WatchdogsView() {
     try {
       const d = await api<WatchdogStatus>('/api/watchdog/status');
       setData(d);
+      onStatusRef.current?.(worstStatus(d.guards));
       setError(null);
       setFetchedAt(Date.now());
       setHist((h) => [...h, { avail: d.memory.available_gb, cg: d.memory.cgroup_current_gb }].slice(-100));
@@ -374,10 +399,7 @@ export function WatchdogsView() {
   }
 
   const m = data.memory;
-  const worst = data.guards.reduce<GuardStatus>(
-    (w, g) => ((STATUS_RANK[g.status] ?? 2) > STATUS_RANK[w] ? g.status : w),
-    'ok',
-  );
+  const worst = worstStatus(data.guards);
   const bannerCls = worst === 'ok' || worst === 'disabled' ? STATUS_STYLE.ok : STATUS_STYLE[worst];
   const cgScale = m.cgroup_max_gb ?? m.cgroup_high_gb ?? Math.max(m.cgroup_current_gb ?? 0, 1);
   const cgPct = ((m.cgroup_current_gb ?? 0) / cgScale) * 100;
@@ -396,19 +418,19 @@ export function WatchdogsView() {
   const text = (v: unknown) => (typeof v === 'string' ? v : JSON.stringify(v));
 
   return (
-    <div className="space-y-4">
+    <div className={compact ? 'space-y-3' : 'space-y-4'}>
       {error && (
         <div className="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
           Lab backend unreachable ({error}). Showing last known data.
         </div>
       )}
 
-      <div className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-4 py-3 ${bannerCls}`}>
+      <div className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border ${compact ? 'px-3 py-2' : 'px-4 py-3'} ${bannerCls}`}>
         <div className="flex items-center gap-2 text-sm font-medium">
           <ShieldCheck className="h-4 w-4" /> {BANNER[worst]}
         </div>
         <div className="flex items-center gap-3 text-[11px] font-mono">
-          <span>updated {ago(fetchedAt ? new Date(fetchedAt).toISOString() : null, now)}</span>
+          {!compact && <span>updated {ago(fetchedAt ? new Date(fetchedAt).toISOString() : null, now)}</span>}
           <button
             type="button"
             onClick={runCheck}
@@ -420,9 +442,9 @@ export function WatchdogsView() {
         </div>
       </div>
 
-      <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
+      <div className={`space-y-3 rounded-lg border border-zinc-800 bg-zinc-900/60 ${compact ? 'p-3' : 'p-4'}`}>
         <h3 className="text-sm font-medium text-zinc-200">Memory</h3>
-        <div className="grid gap-4 md:grid-cols-2">
+        <div className={`grid gap-4 ${compact ? '' : 'md:grid-cols-2'}`}>
           <div className="space-y-1.5">
             <div className="text-xs text-zinc-400">System RAM: {fmt((m.total_gb - m.available_gb), 1)} / {fmt(m.total_gb, 1)} GB used ({fmt(m.used_pct, 0)}%)</div>
             <Bar pct={m.used_pct} color={m.used_pct > 90 ? 'bg-red-500' : m.used_pct > 75 ? 'bg-amber-500' : 'bg-emerald-500'} />
@@ -460,6 +482,29 @@ export function WatchdogsView() {
         </div>
       </div>
 
+      {compact ? (
+        <div className="divide-y divide-zinc-800 rounded-lg border border-zinc-800 bg-zinc-900/60">
+          {data.guards.map((g) => (
+            <details key={g.id} className="px-3 py-2">
+              <summary className="flex cursor-pointer items-center gap-2 text-xs">
+                <Badge status={g.status} />
+                <span className="font-medium text-zinc-200">{g.name}</span>
+              </summary>
+              <p className="mt-1 text-xs text-zinc-300">{g.detail}</p>
+              <p className="mt-1 text-[11px] text-zinc-500">{g.description}</p>
+              <div className="mt-1 flex flex-wrap gap-1">
+                {Object.entries(g.thresholds || {}).map(([k, v]) => (
+                  <span key={k} className="rounded bg-zinc-950 px-1.5 py-0.5 text-[10px] font-mono text-zinc-400">
+                    {k}: {String(v)}
+                  </span>
+                ))}
+              </div>
+              <div className="mt-1 text-[10px] text-zinc-600">checked {ago(g.last_check, now)}</div>
+            </details>
+          ))}
+          {data.guards.length === 0 && <p className="p-3 text-xs text-zinc-500">No guards reported.</p>}
+        </div>
+      ) : (
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {data.guards.map((g) => (
           <div key={g.id} className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
@@ -481,13 +526,26 @@ export function WatchdogsView() {
         ))}
         {data.guards.length === 0 && <p className="text-xs text-zinc-500">No guards reported.</p>}
       </div>
+      )}
 
-      {data.limits && data.limits.settings && <SafetyLimits limits={data.limits} onChanged={load} />}
+      {data.limits && data.limits.settings && <SafetyLimits limits={data.limits} onChanged={load} compact={compact} />}
 
-      <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
+      <div className={`space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/60 ${compact ? 'p-3' : 'p-4'}`}>
         <h3 className="text-sm font-medium text-zinc-200">Top lab processes</h3>
         {data.top_processes.length === 0 ? (
           <p className="text-xs text-zinc-500">No lab processes found.</p>
+        ) : compact ? (
+          <ul className="space-y-1">
+            {data.top_processes.map((p) => (
+              <li key={p.pid} className="rounded border border-zinc-800 bg-zinc-950/60 px-2 py-1 text-xs" title={p.cmd}>
+                <div className="flex justify-between font-mono text-zinc-300">
+                  <span>{p.name} <span className="text-zinc-500">#{p.pid}</span></span>
+                  <span>{fmt(p.rss_gb)} GB</span>
+                </div>
+                <div className="truncate font-mono text-[10px] text-zinc-500">{p.cmd}</div>
+              </li>
+            ))}
+          </ul>
         ) : (
           <table className="w-full text-left text-xs">
             <thead className="text-zinc-500">
@@ -507,10 +565,7 @@ export function WatchdogsView() {
         )}
       </div>
 
-      <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
-        <h3 className="flex items-center gap-2 text-sm font-medium text-zinc-200">
-          <Eye className="h-4 w-4 text-sky-400" /> Active agent watchers
-        </h3>
+      <Section title="Active agent watchers" icon={<Eye className="h-4 w-4 text-sky-400" />} compact={compact}>
         {data.watchers.length === 0 ? (
           <p className="text-xs text-zinc-500">No active watchers.</p>
         ) : (
@@ -529,10 +584,9 @@ export function WatchdogsView() {
             );
           })
         )}
-      </div>
+      </Section>
 
-      <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
-        <h3 className="text-sm font-medium text-zinc-200">Event log (last 50)</h3>
+      <Section title="Event log (last 50)" compact={compact}>
         <div className="flex flex-wrap gap-1.5 text-[11px]">
           {(['all', 'critical', 'warn', 'info'] as const).map((s) => (
             <button
@@ -586,7 +640,7 @@ export function WatchdogsView() {
             })}
           </div>
         )}
-      </div>
+      </Section>
     </div>
   );
 }
