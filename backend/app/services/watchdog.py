@@ -62,6 +62,7 @@ def record_watchdog_event(
 
 def run_watchdog_check() -> dict[str, Any]:
     """Deterministic hardware & experiment health check with zero cloud token usage."""
+    _guard_stamp("thermal", "checked")
     snap = get_telemetry_snapshot()
     temps = snap["temps"]
     egpu = snap["egpu"]
@@ -586,6 +587,13 @@ def check_disk_space() -> list[str]:
 
 
 def check_memory_pressure() -> str:
+    try:
+        from .memory_guard import is_running as _memguard_running
+
+        if _memguard_running():
+            return ""  # the active memory guard thread already covers this
+    except Exception:
+        pass
     cfg = _guard_cfg()
     try:
         import psutil
@@ -727,6 +735,13 @@ def check_db_health(force: bool = False) -> str:
     return ""
 
 
+_GUARD_LAST: dict[str, dict[str, Any]] = {}
+
+
+def _guard_stamp(name: str, result: Any) -> None:
+    _GUARD_LAST[name] = {"at": utc_now(), "result": result}
+
+
 def run_guardrail_checks() -> dict[str, Any]:
     """Run every guardrail independently; one failing never blocks the others."""
     results: dict[str, Any] = {}
@@ -742,6 +757,7 @@ def run_guardrail_checks() -> dict[str, Any]:
         except Exception as exc:
             _log.exception("guardrail %s failed", name)
             results[name] = f"error: {exc}"
+        _guard_stamp(name, results[name])
     return results
 
 

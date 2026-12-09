@@ -65,6 +65,7 @@ export interface Experiment {
   use_egpu: number;
   compute_budget_s: number;
   max_runtime_s?: number | null;
+  max_memory_gb?: number | null;
   stall_timeout_s?: number | null;
   effective_max_runtime_s?: number;
   effective_stall_timeout_s?: number;

@@ -1,0 +1,62 @@
+#!/bin/bash
+# jivvy-swapctl — the ONLY root-level action the Lab (and its AI agents) may take.
+# Installed root-owned to /usr/local/sbin by deploy/install_swapctl.sh and allowed via sudoers
+# without a password. The repo copy is just the source: editing it does nothing until re-installed
+# with sudo, so an agent cannot widen its own root access.
+#
+#   jivvy-swapctl status
+#   jivvy-swapctl set-size <GB>     (2..32; keeps >= 50 GB disk free; path stays /swapfile)
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+SWAP=/swapfile
+TMP=/swapfile.jivvy-tmp
+MIN_GB=2
+MAX_GB=32
+DISK_RESERVE_GB=50
+
+die() { echo "jivvy-swapctl: $*" >&2; exit 1; }
+
+status() {
+  swapon --show --bytes --noheadings --raw | awk '{printf "%s %s %s %s\n", $1, $2, $3, $4}'
+}
+
+mem_avail_kb() { awk '/^MemAvailable:/ {print $2}' /proc/meminfo; }
+swap_used_kb() { awk '$1=="'"$1"'" {print $4}' /proc/swaps; }
+
+make_swap() {  # path size_gb
+  rm -f "$1"
+  fallocate -l "${2}G" "$1" || dd if=/dev/zero of="$1" bs=1M count=$(( $2 * 1024 )) status=none
+  chmod 600 "$1"
+  mkswap "$1" >/dev/null
+  swapon "$1"
+}
+
+set_size() {
+  local gb="$1"
+  [[ "$gb" =~ ^[0-9]+$ ]] || die "size must be a whole number of GB"
+  (( gb >= MIN_GB && gb <= MAX_GB )) || die "size must be between $MIN_GB and $MAX_GB GB"
+  local free_gb
+  free_gb=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
+  # Need room for the temp file + the new file at the same time, plus the reserve.
+  (( free_gb >= 2 * gb + DISK_RESERVE_GB )) || die "not enough disk: ${free_gb} GB free, need $(( 2 * gb + DISK_RESERVE_GB ))"
+
+  # 1) Temporary swap first, so the system is never left without swap while we rebuild /swapfile.
+  make_swap "$TMP" "$gb"
+  # 2) Retire the old /swapfile (its pages move to RAM or the temp swap).
+  if grep -q "^$SWAP " /proc/swaps; then
+    swapoff "$SWAP" || { swapoff "$TMP"; rm -f "$TMP"; die "could not swapoff $SWAP (memory too tight?)"; }
+  fi
+  # 3) Rebuild /swapfile at the new size and switch back.
+  make_swap "$SWAP" "$gb"
+  swapoff "$TMP" && rm -f "$TMP"
+  grep -q "^$SWAP[[:space:]]" /etc/fstab || echo "$SWAP none swap sw 0 0" >> /etc/fstab
+  echo "ok: $SWAP is now ${gb} GB"
+  status
+}
+
+case "${1:-}" in
+  status) status ;;
+  set-size) [[ $# -eq 2 ]] || die "usage: jivvy-swapctl set-size <GB>"; set_size "$2" ;;
+  *) die "usage: jivvy-swapctl status | set-size <GB>" ;;
+esac

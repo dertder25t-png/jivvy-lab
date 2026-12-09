@@ -401,3 +401,132 @@ def save_cloudflare_config(req: CloudflareConfigReq) -> dict[str, Any]:
             (json.dumps(cfg),),
         )
     return {"saved": True, "config": cfg}
+
+
+def _guard_entry(gid: str, name: str, desc: str, fn) -> dict[str, Any]:
+    from ..services.watchdog import _GUARD_LAST
+
+    try:
+        status, detail, thresholds, last = fn()
+    except Exception as exc:  # never 500
+        status, detail, thresholds, last = "error", f"could not read: {exc}", {}, None
+    return {"id": gid, "name": name, "description": desc, "status": status, "detail": detail,
+            "last_check": last, "thresholds": thresholds}
+
+
+@router.get("/api/watchdog/status")
+def watchdog_status() -> dict[str, Any]:
+    import os
+    import shutil
+
+    from ..config import LOGS_DIR, STATE_DIR
+    from ..services import memory_guard as mg
+    from ..services.keep_awake import is_active as keep_awake_active
+    from ..services.watchdog import _GUARD_LAST, _guard_cfg
+
+    try:
+        mem = mg.read_snapshot()
+    except Exception:
+        mem = {"total_gb": 0.0, "available_gb": 0.0, "used_pct": 0.0, "swap_total_gb": 0.0, "swap_used_gb": 0.0,
+               "psi_some_avg10": None, "psi_full_avg10": None, "cgroup_current_gb": None,
+               "cgroup_high_gb": None, "cgroup_max_gb": None, "cgroup_oom_kills": None}
+    cfg = _guard_cfg()
+
+    def last_of(key: str) -> str | None:
+        return (_GUARD_LAST.get(key) or {}).get("at")
+
+    def g_memory():
+        st = mg.get_memory_guard_state()
+        return st["status"], st["detail"], st["thresholds"] or mg._thresholds(), st["last_check"]
+
+    def g_box():
+        cur, hi, mx = mem["cgroup_current_gb"], mem["cgroup_high_gb"], mem["cgroup_max_gb"]
+        d = f"current {cur} GB, high {hi} GB, max {mx} GB"
+        return ("ok" if mx is not None else "warn"), (d if mx is not None else "no memory limit (unlimited). " + d), \
+            {"high_gb": hi if hi is not None else "none", "max_gb": mx if mx is not None else "none"}, utc_now()
+
+    def g_thermal():
+        snap = get_telemetry_snapshot()
+        t = snap.get("temps", {})
+        cpu = max(t.get("coretemp", 0.0), t.get("k10temp", 0.0), t.get("acpitz", 0.0))
+        gpu_note, status = f"GPU {t.get('amdgpu', 0.0)}C", "ok"
+        from ..services.hardware import get_gpu_thermal_headroom
+        crit_m = float(os.environ.get("JIVVY_GPU_CRIT_HEADROOM_C", "4"))
+        warn_m = float(os.environ.get("JIVVY_GPU_WARN_HEADROOM_C", "10"))
+        gpu_crit = gpu_warn = False
+        try:
+            sensors = get_gpu_thermal_headroom()
+        except Exception:
+            sensors = []
+        if sensors:
+            w = min(sensors, key=lambda g: float(g["headroom"]))
+            gpu_note = f"GPU {w['sensor']} {w['temp']}C of {w['crit']}C limit"
+            gpu_crit, gpu_warn = float(w["headroom"]) <= crit_m, float(w["headroom"]) <= warn_m
+        if cpu >= 98.0 or gpu_crit:
+            status = "critical"
+        elif cpu >= 92.0 or gpu_warn:
+            status = "warn"
+        return status, f"CPU {cpu}C, {gpu_note}", {"cpu_warn_c": 92, "cpu_crit_c": 98,
+                "gpu_warn_headroom_c": warn_m, "gpu_crit_headroom_c": crit_m}, last_of("thermal")
+
+    def g_disk():
+        free = min(shutil.disk_usage(str(p)).free for p in (STATE_DIR, LOGS_DIR)) / (1024 ** 3)
+        st = "critical" if free < cfg["disk_crit_gb"] else "warn" if free < cfg["disk_warn_gb"] else "ok"
+        return st, f"{free:.1f} GB free", {"warn_gb": cfg["disk_warn_gb"], "crit_gb": cfg["disk_crit_gb"]}, last_of("disk")
+
+    def g_stuck():
+        with db_session() as conn:
+            n = conn.execute("SELECT COUNT(*) FROM experiments WHERE status = 'running'").fetchone()[0]
+        return "ok", f"{n} running experiment(s) watched", {"stall_s": cfg["stall_s"]}, last_of("stuck")
+
+    def g_logs():
+        return "ok", "Oversized logs are trimmed automatically", {"log_max_mb": cfg["log_max_mb"], "log_keep_mb": cfg["log_keep_mb"]}, last_of("logs")
+
+    def g_db():
+        res = _GUARD_LAST.get("db", {}).get("result")
+        bad = bool(res)
+        return ("critical" if bad else "ok"), (str(res) if bad else "WAL on, quick_check ok"), \
+            {"check_interval_s": cfg["db_check_interval_s"]}, last_of("db")
+
+    def g_awake():
+        a = bool(keep_awake_active())
+        return "ok", ("keeping the laptop awake" if a else "not active (lab idle)"), {"active": "yes" if a else "no"}, None
+
+    watchers: list[dict[str, Any]] = []
+    try:
+        with db_session() as conn:
+            watchers = [dict(r) for r in conn.execute("SELECT * FROM agent_watchers WHERE enabled = 1 ORDER BY id").fetchall()]
+    except Exception:
+        pass
+
+    def g_watchers():
+        return "ok", f"{len(watchers)} active watcher(s)", {"active": len(watchers)}, None
+
+    guards = [
+        _guard_entry("memory_guard", "Memory guard", "Kills the biggest lab process before low memory freezes the laptop.", g_memory),
+        _guard_entry("systemd_memory_box", "Memory box", "The lab service has a hard memory cap so it cannot take the whole machine.", g_box),
+        _guard_entry("thermal", "Temperature", "Pauses experiments when the CPU or GPU gets too hot.", g_thermal),
+        _guard_entry("disk", "Disk space", "Alerts when free disk space runs low.", g_disk),
+        _guard_entry("stuck_experiments", "Stuck experiments", "Ends experiments whose process died or whose log stopped growing.", g_stuck),
+        _guard_entry("log_rotation", "Log rotation", "Trims huge log files so they do not fill the disk.", g_logs),
+        _guard_entry("db_health", "Database health", "Checks the lab database is in safe mode and not corrupted.", g_db),
+        _guard_entry("keep_awake", "Keep awake", "Stops the laptop sleeping while the lab is busy.", g_awake),
+        _guard_entry("agent_watchers", "Agent watchers", "Background watchers that wake an agent when something happens.", g_watchers),
+    ]
+    try:
+        top = mg.top_processes(6)
+    except Exception:
+        top = []
+    try:
+        with db_session() as conn:
+            events = [dict(r) for r in conn.execute("SELECT * FROM watchdog_events ORDER BY id DESC LIMIT 50").fetchall()]
+    except Exception:
+        events = []
+    try:
+        from ..services import memory_limits as _ml
+
+        limits = _ml.safe_full_state()
+    except Exception as exc:
+        limits = {"error": f"limits unavailable: {exc}"}
+    return {"generated_at": utc_now(), "memory": mem, "guards": guards, "top_processes": top,
+            "events": events, "watchers": watchers, "limits": limits}

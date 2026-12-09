@@ -64,6 +64,16 @@ MAX_LIMIT_S = 7 * 24 * 3600
 FINAL_STATUSES = ("completed", "failed", "cancelled", "rejected")
 
 
+def _check_max_memory(v: float | None) -> None:
+    if v is None:
+        return
+    from ..services import memory_limits as ml
+
+    hi = ml.memory_max_gb()
+    if not (ml.EXP_MEMORY_MIN_GB <= v <= hi):
+        raise HTTPException(status_code=422, detail=f"max_memory_gb must be between {ml.EXP_MEMORY_MIN_GB:g} and {hi:g} GB (the lab's memory_max_gb); got {v:g}")
+
+
 def _check_limit(name: str, v: int | None) -> None:
     if v is not None and not (0 <= v <= MAX_LIMIT_S):
         raise HTTPException(status_code=422, detail=f"{name} must be 0..{MAX_LIMIT_S} seconds (0 = no limit, max 7 days)")
@@ -85,8 +95,9 @@ def patch_experiment_limits(exp_id: int, req: ExperimentLimitsReq) -> dict[str, 
     reason = (req.reason or "").strip()
     if not reason:
         raise HTTPException(status_code=422, detail="reason is required")
-    if req.max_runtime_s is None and req.stall_timeout_s is None:
-        raise HTTPException(status_code=422, detail="give max_runtime_s and/or stall_timeout_s")
+    if req.max_runtime_s is None and req.stall_timeout_s is None and req.max_memory_gb is None:
+        raise HTTPException(status_code=422, detail="give max_runtime_s, stall_timeout_s and/or max_memory_gb")
+    _check_max_memory(req.max_memory_gb)
     _check_limit("max_runtime_s", req.max_runtime_s)
     _check_limit("stall_timeout_s", req.stall_timeout_s)
     with db_session() as conn:
@@ -105,6 +116,10 @@ def patch_experiment_limits(exp_id: int, req: ExperimentLimitsReq) -> dict[str, 
             sets.append("stall_timeout_s = ?")
             vals.append(req.stall_timeout_s)
             changes.append(f"stall_timeout {old['effective_stall_timeout_s']}s -> {req.stall_timeout_s}s")
+        if req.max_memory_gb is not None:
+            sets.append("max_memory_gb = ?")
+            vals.append(req.max_memory_gb)
+            changes.append(f"max_memory {old.get('max_memory_gb')} GB -> {req.max_memory_gb:g} GB")
         line = f"[{utc_now()}] {'; '.join(changes)}: {reason}"
         sets.append("limits_note = ?")
         vals.append(((row["limits_note"] or "") + "\n" + line).strip())
@@ -123,15 +138,16 @@ def create_experiment(
     origin_session, origin_agent = resolve_chat_binding(x_jivvy_session, x_jivvy_agent)
     _check_limit("max_runtime_s", req.max_runtime_s)
     _check_limit("stall_timeout_s", req.stall_timeout_s)
+    _check_max_memory(req.max_memory_gb)
     note = ""
-    if req.limits_reason.strip() and (req.max_runtime_s is not None or req.stall_timeout_s is not None):
+    if req.limits_reason.strip() and (req.max_runtime_s is not None or req.stall_timeout_s is not None or req.max_memory_gb is not None):
         note = f"[{utc_now()}] initial limits: {req.limits_reason.strip()}"
     with db_session() as conn:
         cur = conn.execute(
             """
             INSERT INTO experiments
-            (title, hypothesis, script_path, args_json, spec_json, priority, use_egpu, compute_budget_s, max_runtime_s, stall_timeout_s, limits_note, created_at, origin_session_id, origin_agent)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (title, hypothesis, script_path, args_json, spec_json, priority, use_egpu, compute_budget_s, max_runtime_s, stall_timeout_s, max_memory_gb, limits_note, created_at, origin_session_id, origin_agent)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 req.title,
@@ -144,6 +160,7 @@ def create_experiment(
                 req.compute_budget_s,
                 req.max_runtime_s,
                 req.stall_timeout_s,
+                req.max_memory_gb,
                 note,
                 utc_now(),
                 origin_session,

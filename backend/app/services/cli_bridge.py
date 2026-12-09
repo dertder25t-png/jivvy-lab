@@ -73,7 +73,7 @@ def build_compact_context() -> str:
             "- PREFERRED TOOL: `python3 backend/labctl.py <cmd>` wraps all of the above (add --json for raw; "
             "`labctl.py <cmd> -h` for help). Key commands: status | exp list/show/create/approve/start/logs/limits | "
             "wait exp ID --until done --max 240 | watch add/list/rm | alerts --check/--resolve ID | "
-            "memory search/add/update/prune | telemetry | gpu-recover | git log.\n"
+            "mem | mem set | mem swap | mem preflight | memory search/add/update/prune | telemetry | gpu-recover | git log.\n"
             "- Experiments you create automatically wake this chat when they finish (no watcher needed). "
             "Watchers you add are bound to this chat session automatically.\n"
             "- TIME LIMITS ARE YOUR CALL: set them per experiment when creating it "
@@ -197,6 +197,17 @@ def build_builder_context(plan_text: str) -> str:
         "- Reuse existing helpers and make minimal, focused edits.\n"
         "- Run only the targeted test file(s) or build command.\n"
         "- Keep the final summary concise (files changed + verification result)."
+    )
+    parts.append(
+        "MEMORY_SAFETY_RULES (a background QLoRA load once froze this 30 GB laptop):\n"
+        "- The Lab runs in a memory box (MemoryMax 18G); jobs over it are killed. An active memory "
+        "guard also SIGKILLs the largest Lab process when system RAM runs low.\n"
+        "- Before launching model loads/training, check `free -g`, estimate peak RAM (bf16 weights ~= 2 GB "
+        "per 1B params during load, even for 4-bit), and refuse if it won't fit with 4 GB headroom.\n"
+        "- Run `python3 backend/labctl.py mem preflight <GB>` before ANY model load/training. If it fails: raise limits within "
+        "the shown bounds (`mem set ... --reason`), grow swap (`mem swap N --reason`), or shrink the job. Cap a run with "
+        "`exp create/limits --max-memory GB`. Hard bounds are enforced by the Lab; never bypass it with raw systemctl/ulimit.\n"
+        "- Prefer the experiment queue over ad-hoc `nohup ... &` so the watchdogs can track the run."
     )
     return "\n\n".join(parts)
 

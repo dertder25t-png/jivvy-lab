@@ -195,6 +195,7 @@ def decorate_experiment(row: Any) -> dict[str, Any]:
             stall = 7200
     d["effective_max_runtime_s"] = runtime
     d["effective_stall_timeout_s"] = stall
+    d["max_memory_gb"] = d.get("max_memory_gb")
     d["limits_note"] = d.get("limits_note") or ""
     elapsed = None
     if d.get("status") == "running" and d.get("started_at"):
@@ -253,6 +254,7 @@ def init_db(db_path: Path | None = None) -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_memory_cat_title ON research_memory (category, title)")
         _ensure_column(conn, "experiments", "max_runtime_s", "INTEGER")
         _ensure_column(conn, "experiments", "stall_timeout_s", "INTEGER")
+        _ensure_column(conn, "experiments", "max_memory_gb", "REAL")
         _ensure_column(conn, "experiments", "limits_note", "TEXT DEFAULT ''")
         _ensure_column(conn, "experiments", "origin_session_id", "TEXT DEFAULT ''")
         _ensure_column(conn, "experiments", "origin_agent", "TEXT DEFAULT ''")

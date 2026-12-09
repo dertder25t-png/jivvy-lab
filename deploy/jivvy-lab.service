@@ -20,6 +20,15 @@ SendSIGKILL=yes
 TimeoutStopSec=30
 # Keep the Lab itself from being the first thing the OOM killer takes.
 OOMScoreAdjust=-200
+# --- Memory box (added 2026-12-09 after an 18 GB QLoRA load froze the whole laptop) ---
+# Everything the Lab or its agents launch (incl. nohup'd jobs) lives in this cgroup.
+# MemoryHigh: kernel starts squeezing the Lab here. MemoryMax: kernel OOM-kills the biggest
+# process INSIDE the Lab only, so the desktop keeps ~12 GB. Raise both for bigger jobs.
+MemoryHigh=16G
+MemoryMax=18G
+MemorySwapMax=256M
+# When a child gets OOM-killed, keep the Lab server running (default would stop the unit).
+OOMPolicy=continue
 # Tunables (all optional), e.g.:
 # Environment=JIVVY_STALL_S=1800 JIVVY_DISK_WARN_GB=10 JIVVY_DISK_CRIT_GB=3
 

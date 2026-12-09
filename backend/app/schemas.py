@@ -20,12 +20,14 @@ class ExperimentCreateReq(BaseModel):
     compute_budget_s: int = 300
     max_runtime_s: int | None = None  # None = use compute_budget_s; 0 = no runtime cap
     stall_timeout_s: int | None = None  # None = global JIVVY_STALL_S; 0 = never kill for silence
+    max_memory_gb: float | None = None  # None = no per-experiment memory cap (bounds 0.5..memory_max_gb)
     limits_reason: str = ""
 
 
 class ExperimentLimitsReq(BaseModel):
     max_runtime_s: int | None = None
     stall_timeout_s: int | None = None
+    max_memory_gb: float | None = None
     reason: str = ""
 
 

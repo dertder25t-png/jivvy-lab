@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import FRONTEND_DIST_DIR
 from .db import init_db
-from .routes import agents, chat, experiments, system
+from .routes import agents, chat, experiments, limits, system
 from .routes.chat import (
     CHAT_JOBS,
     CHAT_JOBS_LOCK,
@@ -62,8 +62,26 @@ async def lifespan(_app: FastAPI):
     except Exception:
         _log.exception("could not start watchdog loop")
     try:
+        from .services.memory_limits import reapply_saved_on_startup
+
+        reapply_saved_on_startup()
+    except Exception:
+        _log.exception("could not re-apply saved memory limits")
+    try:
+        from .services.memory_guard import start_memory_guard
+
+        start_memory_guard()
+    except Exception:
+        _log.exception("could not start memory guard")
+    try:
         yield
     finally:
+        try:
+            from .services.memory_guard import stop_memory_guard
+
+            stop_memory_guard()
+        except Exception:
+            pass
         stop_event.set()
         if task is not None:
             task.cancel()
@@ -86,6 +104,7 @@ app.include_router(system.router)
 app.include_router(experiments.router)
 app.include_router(agents.router)
 app.include_router(chat.router)
+app.include_router(limits.router)
 
 if FRONTEND_DIST_DIR.exists():
     assets_dir = FRONTEND_DIST_DIR / "assets"

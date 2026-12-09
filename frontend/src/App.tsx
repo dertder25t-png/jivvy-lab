@@ -6,6 +6,7 @@ import {
   FlaskConical,
   GitBranch,
   MessageSquare,
+  ShieldCheck,
   Sliders,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -17,13 +18,15 @@ import { DashboardView } from './components/DashboardView';
 import { ExperimentsView } from './components/ExperimentsView';
 import { HistoryView } from './components/HistoryView';
 import { MemoryView } from './components/MemoryView';
+import { WatchdogsView } from './components/WatchdogsView';
 import { SystemView } from './components/SystemView';
 import type { TelemetrySnapshot } from './types';
 
-type Tab = 'dashboard' | 'experiments' | 'brain' | 'memory' | 'chat' | 'agents' | 'history' | 'system';
+type Tab = 'dashboard' | 'watchdogs' | 'experiments' | 'brain' | 'memory' | 'chat' | 'agents' | 'history' | 'system';
 
 const TABS: Array<{ id: Tab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'dashboard', label: 'Dashboard', icon: Activity },
+  { id: 'watchdogs', label: 'Watchdogs', icon: ShieldCheck },
   { id: 'experiments', label: 'Experiments', icon: FlaskConical },
   { id: 'brain', label: 'Agent Brain', icon: Brain },
   { id: 'memory', label: 'Memory', icon: BookOpen },
@@ -121,6 +124,7 @@ export default function App() {
 
       <main className={tab === 'chat' ? 'mx-auto max-w-[1600px] p-2 sm:p-3' : 'mx-auto max-w-6xl p-4'}>
         {tab === 'dashboard' && <DashboardView telemetry={telemetry} wsConnected={wsConnected} />}
+        {tab === 'watchdogs' && <WatchdogsView />}
         {tab === 'experiments' && <ExperimentsView />}
         {tab === 'brain' && <AgentBrainView />}
         {tab === 'memory' && <MemoryView />}

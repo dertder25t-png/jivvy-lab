@@ -144,7 +144,8 @@ def fmt_dur(sec):
 def limits_line(e):
     el = e.get("elapsed_s")
     return (f"elapsed={fmt_dur(el) if el is not None else '-'}  max_runtime={fmt_dur(e.get('effective_max_runtime_s'))}"
-            f"  stall_timeout={fmt_dur(e.get('effective_stall_timeout_s'))}")
+            f"  stall_timeout={fmt_dur(e.get('effective_stall_timeout_s'))}"
+            f"  max_memory={str(e['max_memory_gb']) + 'GB' if e.get('max_memory_gb') is not None else 'none'}")
 
 
 def exp_row(e):
@@ -184,6 +185,8 @@ def cmd_exp(a):
                 body["max_runtime_s"] = parse_duration(a.max_runtime)
             if a.stall_timeout is not None:
                 body["stall_timeout_s"] = parse_duration(a.stall_timeout)
+            if a.max_memory is not None:
+                body["max_memory_gb"] = a.max_memory
             if a.limits_reason:
                 body["limits_reason"] = a.limits_reason
             if a.spec:
@@ -196,6 +199,8 @@ def cmd_exp(a):
             body["max_runtime_s"] = parse_duration(a.max_runtime)
         if a.stall_timeout is not None:
             body["stall_timeout_s"] = parse_duration(a.stall_timeout)
+        if a.max_memory is not None:
+            body["max_memory_gb"] = a.max_memory
         d = api("PATCH", f"/api/experiments/{a.id}/limits", body)
         emit(a, d, lambda e: print(f"limits updated on #{a.id}: " + limits_line(e)))
     elif s in ("approve", "start", "pause", "resume", "cancel"):
@@ -209,6 +214,78 @@ def cmd_exp(a):
     elif s == "note":
         d = api("POST", f"/api/experiments/{a.id}/notes", {"negative_result_notes": " ".join(a.text)})
         emit(a, d, lambda _: print(f"note saved on #{a.id}"))
+
+
+def _meminfo_gb():
+    out = {}
+    try:
+        for line in open("/proc/meminfo"):
+            k, _, v = line.partition(":")
+            if k in ("MemTotal", "MemAvailable"):
+                out[k] = int(v.split()[0]) / 1024 / 1024
+    except OSError:
+        pass
+    return out
+
+
+def _mem_text(d):
+    s, b, ap, sw = d["settings"], d["bounds"], d["applied"], d["swap"]
+    for k, v in s.items():
+        print(f"{k:20} {v:g}  (bounds {b[k]['min']:g}..{b[k]['max']:g})")
+    print("applied cgroup: " + "  ".join(f"{k.replace('cgroup_', '')}={v if v is not None else 'none'}" for k, v in ap.items()))
+    print(f"swap: {sw['used_gb']:g}/{sw['total_gb']:g} GB used; helper_installed={sw['helper_installed']}"
+          + "".join(f"\n  {x['name']} {x['type']} {x['size_gb']:g} GB (used {x['used_gb']:g})" for x in sw["devices"]))
+    for h in d.get("history", [])[:5]:
+        print(f"  [{h.get('created_at', '')[:19]}] {h['event_type']}: {clip(h['message'], 110)}")
+
+
+def _read_cgroup_current_gb():
+    # lab cgroup memory.current, via our own cgroup (labctl may run inside the lab service)
+    try:
+        for line in open("/proc/self/cgroup"):
+            if line.startswith("0::"):
+                return int(open("/sys/fs/cgroup" + line[3:].strip() + "/memory.current").read()) / 1024 ** 3
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def cmd_mem(a):
+    s = a.sub
+    if s is None:
+        emit(a, api("GET", "/api/limits/memory"), _mem_text)
+    elif s == "set":
+        names = {"memory_high_gb": a.memory_high, "memory_max_gb": a.memory_max, "memory_swap_max_gb": a.swap_max,
+                 "memguard_warn_gb": a.memguard_warn, "memguard_kill_gb": a.memguard_kill, "psi_full_kill": a.psi_full_kill}
+        body = {k: v for k, v in names.items() if v is not None}
+        if not body:
+            raise LabError("give at least one --memory-high/--memory-max/--swap-max/--memguard-warn/--memguard-kill/--psi-full-kill")
+        body["reason"] = a.reason
+        emit(a, api("POST", "/api/limits/memory", body), _mem_text)
+    elif s == "swap":
+        emit(a, api("POST", "/api/limits/swap", {"size_gb": a.size_gb, "reason": a.reason}), _mem_text)
+    elif s == "preflight":
+        d = api("GET", "/api/limits/memory")
+        st, ap = d["settings"], d["applied"]
+        mi = _meminfo_gb()
+        cur = _read_cgroup_current_gb()
+        limits = []
+        if ap.get("cgroup_max_gb") is not None and cur is not None:
+            limits.append((ap["cgroup_max_gb"] - cur, f"lab headroom {ap['cgroup_max_gb'] - cur:.1f} GB (cgroup max {ap['cgroup_max_gb']:g} - in use {cur:.1f})",
+                           f"raise memory_max_gb (bound max {d['bounds']['memory_max_gb']['max']:g}): labctl mem set --memory-max N --reason ..."))
+        if "MemAvailable" in mi:
+            h = mi["MemAvailable"] - st["memguard_kill_gb"] - 2
+            limits.append((h, f"system headroom {h:.1f} GB (MemAvailable {mi['MemAvailable']:.1f} - guard kill {st['memguard_kill_gb']:g} - 2)",
+                           "free RAM, grow swap (labctl mem swap N), or shrink the job"))
+        if not limits:
+            raise LabError("cannot read memory state for preflight")
+        worst = min(limits, key=lambda x: x[0])
+        if a.need_gb <= worst[0]:
+            print(f"ok: need {a.need_gb:g} GB fits ({worst[1]})")
+            return 0
+        short = a.need_gb - worst[0]
+        print(f"NOT ENOUGH MEMORY: need {a.need_gb:g} GB but {worst[1]}; short by {short:.1f} GB.\nFix: {worst[2]}")
+        return 2
 
 
 def cmd_watch(a):
@@ -385,6 +462,7 @@ def build_parser():
     x.add_argument("--spec", help="spec JSON string"); x.add_argument("--priority", type=int, default=5)
     x.add_argument("--budget", type=int, default=300, help="compute_budget_s")
     x.add_argument("--no-egpu", action="store_true")
+    x.add_argument("--max-memory", type=float, help="per-experiment RAM cap in GB (process group is SIGKILLed above it)")
     x.add_argument("--max-runtime", help="runtime cap, e.g. 90m, 6h, 2d or seconds; 0 = no cap (default: --budget)")
     x.add_argument("--stall-timeout", help="kill after this long with no log output, e.g. 2h; 0 = never (default: global)")
     x.add_argument("--limits-reason", default="", help="why you chose these limits")
@@ -394,6 +472,7 @@ def build_parser():
             x.add_argument("--by", default="researcher")
     x = add("limits", "change time limits of an experiment (also while running)", 'labctl exp limits 44 --max-runtime 6h --stall-timeout 0 --reason "4 tests share the GPU, ~3x slower"', es)
     x.add_argument("id", type=int); x.add_argument("--max-runtime"); x.add_argument("--stall-timeout")
+    x.add_argument("--max-memory", type=float, help="GB")
     x.add_argument("--reason", required=True)
     x = add("logs", "tail an experiment log", "labctl exp logs 44 --tail 50", es)
     x.add_argument("id", type=int); x.add_argument("--tail", type=int, default=40)
@@ -415,6 +494,19 @@ def build_parser():
     for name in ("rm", "trigger"):
         x = add(name, f"{name} a watcher", f"labctl watch {name} 3", ws); x.add_argument("id", type=int)
     w.set_defaults(fn=cmd_watch)
+
+    mm = add("mem", "memory/swap safety limits (hard bounds are enforced by the Lab)", "labctl mem\n  labctl mem set --memory-max 20 --memguard-kill 3 --reason \"bigger model\"\n  labctl mem swap 16 --reason \"...\"\n  labctl mem preflight 12")
+    mms = mm.add_subparsers(dest="sub")
+    x = add("set", "change limits (must stay inside the shown bounds)", 'labctl mem set --memory-max 20 --reason "7B QLoRA needs 14 GB"', mms)
+    for f in ("memory-high", "memory-max", "swap-max", "memguard-warn", "memguard-kill"):
+        x.add_argument("--" + f, type=float, help="GB")
+    x.add_argument("--psi-full-kill", type=float, help="percent")
+    x.add_argument("--reason", required=True)
+    x = add("swap", "resize the swap file (2..32 GB, needs the root helper)", 'labctl mem swap 16 --reason "load 14B model"', mms)
+    x.add_argument("size_gb", type=int); x.add_argument("--reason", required=True)
+    x = add("preflight", "exit 0 if NEED_GB fits, else exit 2 with what to change", "labctl mem preflight 12", mms)
+    x.add_argument("need_gb", type=float)
+    mm.set_defaults(fn=cmd_mem)
 
     x = add("alerts", "list unresolved watchdog alerts", "labctl alerts --check\n  labctl alerts --resolve 60")
     x.add_argument("--resolve", type=int, metavar="ID"); x.add_argument("--check", action="store_true", help="run a watchdog check first")

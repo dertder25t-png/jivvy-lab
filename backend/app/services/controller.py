@@ -547,7 +547,7 @@ def _outcome_from_log(log_path: str) -> tuple[str, dict[str, Any], str]:
     return "failed", {}, "\n".join(lines[-8:])
 
 
-def mark_experiment_ended(exp_id: int, reason: str, only_if_pid: int | None = None) -> str:
+def mark_experiment_ended(exp_id: int, reason: str, only_if_pid: int | None = None, force_failed: bool = False) -> str:
     """Mark a 'running'/'paused' experiment finished (completed if its log has METRICS_JSON, else failed)."""
     with db_session() as conn:
         row = conn.execute(
@@ -558,6 +558,8 @@ def mark_experiment_ended(exp_id: int, reason: str, only_if_pid: int | None = No
         if only_if_pid is not None and row["pid"] != only_if_pid:
             return row["status"]
         status, metrics, tail = _outcome_from_log(row["log_path"] or "")
+        if force_failed:  # e.g. killed by the memory guard: partial METRICS_JSON is not success
+            status = "failed"
         note = "" if status == "completed" else f"[lab guardrail] {reason}\n{tail}".strip()
         conn.execute(
             "UPDATE experiments SET status = ?, pid = NULL, metrics_json = ?, error_message = ?, finished_at = ? WHERE id = ?",

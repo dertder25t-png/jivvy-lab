@@ -479,6 +479,7 @@ export function ExperimentsView() {
                   {exp.status === 'running' && <span>elapsed {fmtDur(exp.elapsed_s)}</span>}
                   <span>max runtime {fmtDur(exp.effective_max_runtime_s ?? exp.compute_budget_s)}</span>
                   <span>stall timeout {fmtDur(exp.effective_stall_timeout_s)}</span>
+                  <span>max memory {exp.max_memory_gb != null ? `${exp.max_memory_gb} GB` : "default"}</span>
                 </div>
               </div>
 
