@@ -144,7 +144,7 @@ export function DashboardView({ telemetry, wsConnected }: Props) {
             {cpuTemp > 0 ? `${cpuTemp}°C` : '—'}
           </div>
           <div className="mt-1 text-[11px] text-zinc-500 tabular-nums">
-            CPU {telemetry.cpu.percent_est}% ({telemetry.cpu.cores}c) {gpuTemp > 0 ? `• GPU ${gpuTemp}°C` : ''}
+            CPU {telemetry.cpu.percent_est}% ({telemetry.cpu.cores}c) {gpuTemp > 0 ? `• GPU ${gpuTemp}°C` : ''}{telemetry.temps.amdgpu_junction ? ` (hot spot ${telemetry.temps.amdgpu_junction}°C, VRAM ${telemetry.temps.amdgpu_mem ?? '—'}°C)` : ''}
           </div>
         </div>
       </div>

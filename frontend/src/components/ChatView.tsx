@@ -34,10 +34,20 @@ import {
   type AttachmentItem,
   type ChatSessionInfo,
   type LiveEvent,
-  type ModelOption,
   type PermChoice,
   type WorkflowPresetId,
 } from './chat/types';
+import {
+  FALLBACK_CATALOG,
+  PERM_LEVELS,
+  firstModelForAgent,
+  loadPrefs,
+  permValue,
+  resolveSelection,
+  savePrefs,
+  type ModelCatalog,
+  type StoredPrefs,
+} from './chat/modelCatalog';
 import { WorkflowControls } from './chat/WorkflowControls';
 
 interface ChatViewProps {
@@ -231,30 +241,6 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
       return 'chat';
     }
   });
-  const [agent, setAgent] = useState<AgentChoice>(() => {
-    try {
-      const saved = localStorage.getItem('jivvy.chat.agent');
-      return saved === 'agy' || saved === 'claude' || saved === 'gemini' ? saved : 'agy';
-    } catch {
-      return 'agy';
-    }
-  });
-  const [builderAgent, setBuilderAgent] = useState<AgentChoice>(() => {
-    try {
-      const saved = localStorage.getItem('jivvy.chat.builderAgent');
-      return saved === 'agy' || saved === 'claude' || saved === 'gemini' ? saved : 'claude';
-    } catch {
-      return 'claude';
-    }
-  });
-  const [permissionMode, setPermissionMode] = useState<PermChoice>(() => {
-    try {
-      const saved = localStorage.getItem('jivvy.chat.permissionMode');
-      return saved === 'auto' || saved === 'acceptEdits' || saved === 'plan' ? saved : 'auto';
-    } catch {
-      return 'auto';
-    }
-  });
   const [includeContext, setIncludeContext] = useState(true);
   const [includeHistory, setIncludeHistory] = useState(true);
   const [auditMode, setAuditMode] = useState<'smart' | 'always' | 'skip'>(() => {
@@ -265,34 +251,33 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
       return 'smart';
     }
   });
-  const [builderEffort, setBuilderEffort] = useState<'' | 'low' | 'medium' | 'high'>(() => {
-    try {
-      const s = localStorage.getItem('jivvy.chat.builderEffort');
-      return s === 'low' || s === 'medium' || s === 'high' ? s : '';
-    } catch {
-      return '';
-    }
-  });
-
   const [agentConfigs, setAgentConfigs] = useState<AgentConfig[]>([]);
-  const [modelOptions, setModelOptions] = useState<Record<string, ModelOption[]>>({});
+  const [catalog, setCatalog] = useState<ModelCatalog>(FALLBACK_CATALOG);
   const [refreshingModels, setRefreshingModels] = useState(false);
-  const [agentModels, setAgentModels] = useState<Record<AgentChoice, string>>(() => {
-    const defaults: Record<AgentChoice, string> = {
-      agy: '',
-      claude: 'sonnet',
-      gemini: 'gemini-2.5-pro',
-    };
-    try {
-      const saved = localStorage.getItem('jivvy.chat.agentModels');
-      if (saved) {
-        return { ...defaults, ...JSON.parse(saved) };
-      }
-    } catch {
-      // ignore
-    }
-    return defaults;
-  });
+  const [prefs, setPrefs] = useState<StoredPrefs>(() => loadPrefs(sessionId));
+  const loadedPrefsFor = useRef(sessionId);
+  const primary = resolveSelection(catalog, prefs.model);
+  const builderRes = resolveSelection(catalog, prefs.builder);
+  const agent: AgentChoice = primary.agent;
+  const builderAgent: AgentChoice = builderRes.agent;
+  const permissionMode = permValue(catalog, agent, prefs.perm);
+  const builderEffort = builderRes.effort;
+
+  function updatePrefs(patch: Partial<StoredPrefs>) {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      savePrefs(sessionId, next);
+      return next;
+    });
+  }
+  function setAgent(target: AgentChoice) {
+    const m = firstModelForAgent(catalog, target);
+    if (m) updatePrefs({ model: { key: m.key, effort: m.default_effort } });
+  }
+  function modelForAgent(target: AgentChoice): string {
+    if (target === agent) return primary.model;
+    return firstModelForAgent(catalog, target)?.model || '';
+  }
 
   // Live streaming & independent job state
   const [activeJobs, setActiveJobs] = useState<ActiveChatJob[]>([]);
@@ -340,24 +325,22 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
       localStorage.setItem('jivvy.chat.leftOpen', String(leftOpen));
       localStorage.setItem('jivvy.chat.rightOpen', String(rightOpen));
       localStorage.setItem('jivvy.chat.workflow', workflow);
-      localStorage.setItem('jivvy.chat.agent', agent);
-      localStorage.setItem('jivvy.chat.builderAgent', builderAgent);
-      localStorage.setItem('jivvy.chat.permissionMode', permissionMode);
-      localStorage.setItem('jivvy.chat.agentModels', JSON.stringify(agentModels));
       localStorage.setItem('jivvy.chat.auditMode', auditMode);
-      localStorage.setItem('jivvy.chat.builderEffort', builderEffort);
     } catch {
       // ignore storage errors
     }
-  }, [sessionId, leftOpen, rightOpen, workflow, agent, builderAgent, permissionMode, agentModels, auditMode, builderEffort]);
+  }, [sessionId, leftOpen, rightOpen, workflow, auditMode]);
+
+  useEffect(() => {
+    if (loadedPrefsFor.current === sessionId) return;
+    loadedPrefsFor.current = sessionId;
+    setPrefs(loadPrefs(sessionId));
+  }, [sessionId]);
 
   function applyWorkflowPreset(presetId: WorkflowPresetId) {
     const cfg = WORKFLOW_PRESETS.find((p) => p.id === presetId);
     if (!cfg) return;
     setWorkflow(presetId);
-    setAgent(cfg.defaultAgent);
-    setBuilderAgent(cfg.defaultBuilder);
-    setPermissionMode(cfg.defaultPerm);
   }
 
   const loadSession = useCallback(async (targetSession: string) => {
@@ -401,35 +384,20 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
     return jobs;
   }, []);
 
-  // Load model presets and configured defaults once
+  // Load the model catalog and agent configs once
   useEffect(() => {
-    Promise.all([
-      api<Record<string, ModelOption[]>>('/api/agents/models').catch(() => ({})),
-      api<{ configs: AgentConfig[] }>('/api/agents').catch(() => ({ configs: [] })),
-    ]).then(([models, agentsData]) => {
-      setModelOptions(models);
-      if (agentsData.configs?.length) {
-        setAgentConfigs(agentsData.configs);
-        setAgentModels((prev) => {
-          const next = { ...prev };
-          for (const c of agentsData.configs) {
-            if (c.agent === 'agy' || c.agent === 'claude' || c.agent === 'gemini') {
-              if (!next[c.agent] && c.model_name) {
-                next[c.agent] = c.model_name;
-              }
-            }
-          }
-          return next;
-        });
-      }
-    });
+    api<ModelCatalog>('/api/agents/catalog')
+      .then((c) => c?.models?.length && setCatalog(c))
+      .catch(() => {});
+    api<{ configs: AgentConfig[] }>('/api/agents')
+      .then((d) => d.configs?.length && setAgentConfigs(d.configs))
+      .catch(() => {});
   }, []);
 
   async function refreshModels() {
     setRefreshingModels(true);
     try {
-      const models = await api<Record<string, ModelOption[]>>('/api/agents/models?refresh=true');
-      setModelOptions(models);
+      setCatalog(await api<ModelCatalog>('/api/agents/catalog?refresh=true'));
     } catch (err) {
       setError(String(err));
     } finally {
@@ -702,8 +670,8 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
           permission_mode: permissionMode,
           include_context: includeContext,
           include_history: includeHistory,
-          model: agentModels[targetAgent] || '',
-          builder_model: agentModels[builderAgent] || '',
+          model: modelForAgent(targetAgent),
+          builder_model: builderRes.model,
           workflow_preset: workflow,
           attachments: sentAttachments.map((a) => ({ name: a.name, content: a.content })),
         }),
@@ -725,8 +693,8 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
       const res = await api<{ job_id: string }>(`/api/chat/delegate-async/${msgId}`, {
         method: 'POST',
         body: JSON.stringify({
-          builder_model: agentModels[builderAgent] || undefined,
-          planner_model: agentModels[agent] || undefined,
+          builder_model: builderRes.model || undefined,
+          planner_model: primary.model || undefined,
           audit_mode: auditMode,
           effort: builderEffort || undefined,
         }),
@@ -753,8 +721,8 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
           permission_mode: permissionMode,
           include_context: includeContext,
           include_history: true,
-          model: agentModels[targetAgent] || null,
-          builder_model: agentModels[builderAgent] || null,
+          model: modelForAgent(targetAgent) || null,
+          builder_model: builderRes.model || null,
           workflow_preset: workflow,
         }),
       });
@@ -805,7 +773,7 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
   function askClaudeAboutAlert(alert: { id: number; severity: string; event_type: string; message: string }) {
     setWorkflow('chat');
     setAgent('claude');
-    setPermissionMode('auto');
+    updatePrefs({ perm: 'full' });
     setInput(
       `@claude Investigate watchdog alert #${alert.id} ([${alert.severity}] ${alert.event_type}): ${alert.message}. Check telemetry/logs, fix or mitigate if needed, and resolve the alert via POST /api/watchdog/resolve/${alert.id}.`
     );
@@ -903,21 +871,15 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
             <WorkflowControls
               workflow={workflow}
               onSelectWorkflow={applyWorkflowPreset}
-              agent={agent}
-              onChangeAgent={setAgent}
-              builderAgent={builderAgent}
-              onChangeBuilderAgent={setBuilderAgent}
-              permissionMode={permissionMode}
-              onChangePermissionMode={setPermissionMode}
-              agentModels={agentModels}
-              onChangeAgentModel={(target, model) =>
-                setAgentModels((prev) => ({ ...prev, [target]: model }))
-              }
-              modelOptions={modelOptions}
+              catalog={catalog}
+              model={prefs.model}
+              onChangeModel={(sel) => updatePrefs({ model: sel })}
+              perm={prefs.perm}
+              onChangePerm={(perm) => updatePrefs({ perm })}
+              builder={prefs.builder}
+              onChangeBuilder={(sel) => updatePrefs({ builder: sel })}
               auditMode={auditMode}
               onChangeAuditMode={setAuditMode}
-              builderEffort={builderEffort}
-              onChangeBuilderEffort={setBuilderEffort}
               onRefreshModels={refreshModels}
               refreshingModels={refreshingModels}
               contextBudget={contextBudget}
@@ -1025,8 +987,8 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
                   <p className="text-xs text-zinc-500">
                     Preset <strong className="text-zinc-300">{currentPreset.label}</strong> ·{' '}
                     <span className="font-mono text-zinc-300">{agent.toUpperCase()}</span>
-                    {agentModels[agent] ? ` (${agentModels[agent]})` : ''} ·{' '}
-                    <span className="font-mono">{permissionMode}</span>
+                    {` (${primary.entry.label}${primary.effort ? ' ' + primary.effort : ''})`} ·{' '}
+                    <span className="text-zinc-300">{PERM_LEVELS.find((p) => p.id === prefs.perm)?.label}</span>
                   </p>
                 </div>
                 <div className="flex flex-wrap justify-center gap-2 max-w-xl pt-1">
@@ -1061,7 +1023,7 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
                     m={m}
                     busy={busy}
                     builderAgent={builderAgent}
-                    builderModel={agentModels[builderAgent]}
+                    builderModel={builderRes.model}
                     onDelegate={delegate}
                     onContinue={continueInterrupted}
                   />

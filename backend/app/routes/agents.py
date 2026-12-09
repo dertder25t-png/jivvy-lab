@@ -6,7 +6,7 @@ from fastapi import APIRouter, Header, HTTPException
 
 from ..db import db_session, resolve_chat_binding, utc_now
 from ..schemas import AgentConfigUpdateReq, AgentInvokeReq, WatcherCreateReq, WatcherUpdateReq
-from ..services.cli_bridge import discover_cli_tools, get_agent_model_options, invoke_cli_agent
+from ..services.cli_bridge import discover_cli_tools, get_agent_model_options, get_model_catalog, invoke_cli_agent
 
 router = APIRouter()
 
@@ -22,6 +22,11 @@ def get_agents() -> dict[str, Any]:
 @router.get("/api/agents/models")
 def get_agent_models(refresh: bool = False) -> dict[str, list[dict[str, str]]]:
     return get_agent_model_options(force_refresh=refresh)
+
+
+@router.get("/api/agents/catalog")
+def get_agent_catalog(refresh: bool = False) -> dict[str, Any]:
+    return get_model_catalog(force_refresh=refresh)
 
 
 @router.get("/api/agents/token-stats")

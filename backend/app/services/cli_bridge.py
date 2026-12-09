@@ -445,13 +445,23 @@ def _build_cli_command(
             cmd.extend(["--model", model])
         cmd.extend(add_dir_args)
     elif agent == "agy":
-        agy_mode = "accept-edits" if eff_mode == "acceptEdits" else eff_mode
+        # AGY only accepts accept-edits|auto|plan and 'auto' is rejected on some accounts,
+        # so full autonomy = accept-edits + --dangerously-skip-permissions.
+        agy_full = eff_mode in ("auto", "bypassPermissions")
+        if agy_full or eff_mode == "acceptEdits":
+            agy_mode = "accept-edits"
+        elif eff_mode in ("plan", "default", "ask"):
+            agy_mode = "plan"
+        else:
+            agy_mode = eff_mode
         if agy_mode == "plan":
             full_prompt += (
                 "\n\nCONSTRAINT: You are in read-only plan mode where all tools (including ReadFile and Bash) are disabled. "
                 "Do NOT invoke any tools; answer directly using only the SHARED_STATE and RECENT_MEMORY context above."
             )
         cmd = [cli_bin, "-p", full_prompt, "--output-format", out_fmt, "--mode", agy_mode]
+        if agy_full:
+            cmd.append("--dangerously-skip-permissions")
         if conv:
             cmd.extend(["--conversation", conv])
         if model:
@@ -1182,3 +1192,117 @@ def invoke_cli_agent_stream(
         "conversation_id": conv_id,
         "trace": trace_events[:60],
     }
+
+
+# ---------------------------------------------------------------------------
+# Friendly model catalog (one entry per selectable model; AGY ids collapsed into families)
+# ---------------------------------------------------------------------------
+AGY_EFFORTS = ["low", "medium", "high", "xhigh"]
+CATALOG_DEFAULT_KEY = "claude:sonnet-5-5"
+
+# Permission mode shown in the UI -> value the CLI actually accepts
+PERMISSION_MODES: dict[str, dict[str, str]] = {
+    "claude": {"ask": "default", "edits": "acceptEdits", "full": "bypassPermissions"},
+    "agy": {"ask": "plan", "edits": "acceptEdits", "full": "bypassPermissions"},
+    "gemini": {"ask": "default", "edits": "acceptEdits", "full": "bypassPermissions"},
+}
+
+_CLAUDE_CATALOG = [
+    ("opus-5-5", "claude-opus-5-5", "Opus 5.5", "Strongest reasoning, slowest", "deep"),
+    ("sonnet-5-5", "claude-sonnet-5-5", "Sonnet 5.5", "Balanced \u2014 recommended default", "balanced"),
+    ("haiku-5-5", "claude-haiku-5-5", "Haiku 5.5", "Fast and cheap for simple tasks", "fast"),
+    ("fable-5-2", "claude-fable-5-2", "Fable 5.2", "Fast frontier model", "fast"),
+]
+_GEMINI_CATALOG = [
+    ("gemini-2.5-pro", "Gemini 2.5 Pro", "Strong reasoning, long context", "deep"),
+    ("gemini-2.5-flash", "Gemini 2.5 Flash", "Fast and cheap", "fast"),
+    ("gemini-2.0-flash", "Gemini 2.0 Flash", "Older fast model", "fast"),
+]
+
+
+def _friendly_family_label(family: str) -> str:
+    """gemini-4-neon -> 'Gemini 4 Neon'; claude-opus-5-5 -> 'Claude Opus 5.5'."""
+    out: list[str] = []
+    for tok in family.split("-"):
+        if tok.isdigit() and out and out[-1].replace(".", "").isdigit():
+            out[-1] = f"{out[-1]}.{tok}"
+        else:
+            out.append(tok if tok.isdigit() else tok.capitalize())
+    return " ".join(out)
+
+
+def _agy_family_entries(models: list[dict[str, str]]) -> list[dict[str, Any]]:
+    families: dict[str, dict[str, str]] = {}
+    order: list[str] = []
+    singles: list[dict[str, str]] = []
+    for m in models:
+        mid = (m.get("id") or "").strip()
+        if not mid:
+            continue
+        head, _, tail = mid.rpartition("-")
+        if head and tail in AGY_EFFORTS:
+            if head not in families:
+                families[head] = {}
+                order.append(head)
+            families[head][tail] = mid
+        else:
+            singles.append(m)
+    entries: list[dict[str, Any]] = []
+    for fam in order:
+        by_eff = families[fam]
+        efforts = [e for e in AGY_EFFORTS if e in by_eff]
+        default_eff = "high" if "high" in by_eff else ("medium" if "medium" in by_eff else efforts[0])
+        entries.append({
+            "key": f"agy:{fam}", "agent": "agy", "model": by_eff[default_eff],
+            "label": _friendly_family_label(fam), "group": "AGY (Antigravity)",
+            "hint": "Pick an effort level; higher is slower and more thorough",
+            "speed": "balanced", "supports_effort": True, "efforts": efforts,
+            "default_effort": default_eff, "effort_models": by_eff,
+        })
+    for m in singles:
+        mid = m["id"].strip()
+        entries.append({
+            "key": f"agy:{mid}", "agent": "agy", "model": mid,
+            "label": _friendly_family_label(mid), "group": "AGY (Antigravity)",
+            "hint": (m.get("label") or "").strip() or "AGY model",
+            "speed": "balanced", "supports_effort": False, "efforts": [],
+            "default_effort": "", "effort_models": {},
+        })
+    return entries
+
+
+def get_model_catalog(force_refresh: bool = False) -> dict[str, Any]:
+    tools = discover_cli_tools()
+    avail = {a: bool(tools.get(a, {}).get("installed")) for a in ("claude", "agy", "gemini")}
+    models: list[dict[str, Any]] = []
+    for slug, mid, label, hint, speed in _CLAUDE_CATALOG:
+        models.append({
+            "key": f"claude:{slug}", "agent": "claude", "model": mid, "label": label,
+            "group": "Claude", "hint": hint, "speed": speed,
+            "supports_effort": False, "efforts": [], "default_effort": "", "effort_models": {},
+        })
+    models.extend(_agy_family_entries(discover_agy_models(force_refresh=force_refresh)))
+    for mid, label, hint, speed in _GEMINI_CATALOG:
+        models.append({
+            "key": f"gemini:{mid}", "agent": "gemini", "model": mid, "label": label,
+            "group": "Gemini CLI", "hint": hint, "speed": speed,
+            "supports_effort": False, "efforts": [], "default_effort": "", "effort_models": {},
+        })
+    for m in models:
+        m["available"] = avail.get(m["agent"], False)
+    return {
+        "models": models,
+        "default_key": CATALOG_DEFAULT_KEY,
+        "permission_modes": PERMISSION_MODES,
+        "efforts": AGY_EFFORTS,
+    }
+
+
+def resolve_catalog_model(key: str, effort: str = "") -> tuple[str, str] | None:
+    """Map (catalog key, effort) back to the exact (agent, model id) the CLI expects."""
+    for m in get_model_catalog()["models"]:
+        if m["key"] == key:
+            if m["supports_effort"]:
+                return m["agent"], m["effort_models"].get(effort) or m["model"]
+            return m["agent"], m["model"]
+    return None

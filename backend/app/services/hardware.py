@@ -87,6 +87,10 @@ def get_temperatures() -> dict[str, float]:
                     temps[f"amdgpu_{label}"] = round(raw / 1000.0, 1)
         if readings:
             temps[name] = max(readings)
+    # Headline GPU temperature = 'edge' (what system monitors show). Hot spot / VRAM stay
+    # available as amdgpu_junction / amdgpu_mem; the watchdog checks each against its own limit.
+    if "amdgpu_edge" in temps:
+        temps["amdgpu"] = temps["amdgpu_edge"]
     return temps
 
 
