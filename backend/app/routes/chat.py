@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 import time
 import uuid
@@ -10,14 +11,22 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 
+from .. import config as _cfg
 from ..db import db_session, utc_now
 from ..schemas import ChatCompactReq, ChatDelegateReq, ChatSendReq, ChatSteerReq
-from ..services.cli_bridge import build_builder_context, compact_plan_for_builder, invoke_cli_agent
+from ..services.cli_bridge import (
+    build_builder_context,
+    build_handoff_summary,
+    classify_failure,
+    compact_plan_for_builder,
+    invoke_cli_agent,
+)
 from ..services.controller import build_state_header, check_and_compact_session, estimate_session_tokens
 from ..services.git_history import get_commit_diff
 from ..services.watchdog import evaluate_watchers, record_task_step
 
 router = APIRouter()
+log = logging.getLogger(__name__)
 
 CHAT_JOBS: dict[str, dict[str, Any]] = {}
 CHAT_JOBS_LOCK = threading.Lock()
@@ -35,6 +44,8 @@ def _get_session_conversation_id(session_id: str, agent: str) -> str | None:
     for r in rows:
         try:
             meta = json.loads(r["plan_json"] or "{}")
+            if meta.get("context_rotated"):
+                return None  # context nearly full: the next turn must start a fresh, seeded conversation
             cid = str(meta.get("conversation_id") or "").strip()
             if cid:
                 return cid
@@ -162,7 +173,185 @@ def _push_job_event(job_id: str, evt: dict[str, Any]) -> None:
         summary = _summarize_job_action(evt)
         if summary:
             job["last_action"] = summary
-        job["events"].append({"seq": len(job["events"]), "ts": round(now - job["started_at"], 2), **evt})
+        dropped = int(job.get("events_dropped") or 0)
+        job["events"].append({"seq": dropped + len(job["events"]), "ts": round(now - job["started_at"], 2), **evt})
+        cap = max(100, int(_cfg.CHAT_JOB_MAX_EVENTS))
+        if len(job["events"]) > cap:
+            # Drop the oldest tenth; `events_dropped` keeps absolute seq numbers stable for stream readers.
+            cut = max(1, cap // 10)
+            del job["events"][:cut]
+            job["events_dropped"] = dropped + cut
+
+
+def _prune_finished_jobs() -> None:
+    """Forget long-finished jobs so CHAT_JOBS (and their event logs) cannot grow without bound."""
+    cutoff = time.monotonic() - _cfg.CHAT_JOB_RETENTION_S
+    with CHAT_JOBS_LOCK:
+        stale = [
+            jid for jid, j in CHAT_JOBS.items()
+            if j.get("status") != "running" and float(j.get("last_activity_at") or j.get("started_at") or 0) < cutoff
+        ]
+        for jid in stale:
+            CHAT_JOBS.pop(jid, None)
+
+
+def _job_text_tail(job_id: str, limit: int = 3000) -> str:
+    with CHAT_JOBS_LOCK:
+        job = CHAT_JOBS.get(job_id)
+        events = list(job["events"][-400:]) if job else []
+    return "".join(str(e.get("text") or "") for e in events if e.get("type") == "text_delta")[-limit:]
+
+
+def _insert_chat_message(session_id: str, sender: str, content: str, meta: dict[str, Any], plan_status: str = "none") -> dict[str, Any]:
+    """Insert a chat row, retrying on transient DB errors; falls back to an unsaved row so a job can always finish."""
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            with db_session() as conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO chat_messages (session_id, sender, content, plan_json, plan_status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (session_id, sender, content, json.dumps(meta, default=str), plan_status, utc_now()),
+                )
+                return dict(conn.execute("SELECT * FROM chat_messages WHERE id = ?", (cur.lastrowid,)).fetchone())
+        except Exception as exc:
+            last_exc = exc
+            time.sleep(0.5 * (attempt + 1))
+    log.error("chat message insert failed: %s", last_exc)
+    return {
+        "id": 0, "session_id": session_id, "sender": sender, "content": content,
+        "plan_json": json.dumps({**meta, "unsaved": True}, default=str), "plan_status": plan_status, "created_at": utc_now(),
+    }
+
+
+def _rotation_pending(session_id: str, conversation_id: str | None) -> bool:
+    """True when the newest agent reply flagged its conversation as too large to keep resuming."""
+    try:
+        with db_session() as conn:
+            rows = conn.execute(
+                "SELECT plan_json FROM chat_messages WHERE session_id = ? AND sender != 'user' ORDER BY id DESC LIMIT 5",
+                (session_id,),
+            ).fetchall()
+        for r in rows:
+            meta = json.loads(r["plan_json"] or "{}")
+            cid = str(meta.get("conversation_id") or "").strip()
+            if not cid and not meta.get("context_rotated"):
+                continue
+            return bool(meta.get("context_rotated")) and (not conversation_id or conversation_id == cid)
+    except Exception:
+        pass
+    return False
+
+
+def _guarded_worker(job_id: str, session_id: str, agent: str, body: Any) -> Any:
+    """Wrap a job thread so an unexpected exception still finishes the job instead of leaving it 'running' forever."""
+
+    def run() -> None:
+        try:
+            body()
+        except BaseException as exc:  # noqa: BLE001
+            log.exception("chat job %s crashed", job_id)
+            msg = _insert_chat_message(
+                session_id, agent, f"[{agent.upper()} chat job crashed: {exc}. Send a follow-up to resume.]",
+                {"run_status": "error", "job_crash": True},
+            )
+            with CHAT_JOBS_LOCK:
+                if job_id in CHAT_JOBS:
+                    CHAT_JOBS[job_id]["status"] = "done"
+                    CHAT_JOBS[job_id]["message"] = msg
+                    CHAT_JOBS[job_id]["error"] = str(exc)
+            _push_job_event(job_id, {"type": "error", "text": f"Job crashed: {exc}"})
+            _push_job_event(job_id, {"type": "done", "status": "done", "message": msg})
+
+    return run
+
+
+_RETRYABLE_KINDS = ("stall", "timeout", "transient", "crash")
+_RETRY_LABELS = {"stall": "stall", "timeout": "timeout", "transient": "transient API error", "crash": "CLI crash"}
+
+
+def _retry_delay(retries: int) -> float:
+    seq = _cfg.CHAT_RETRY_BACKOFF_S or (30,)
+    return float(seq[min(retries, len(seq) - 1)])
+
+
+def _run_turn_with_recovery(
+    *,
+    job_id: str,
+    session_id: str,
+    agent: str,
+    role: str,
+    prompt: str,
+    conv: str,
+    include_context: bool,
+    permission_mode: str | None,
+    model: str | None,
+    on_event: Any,
+    cancel_evt: threading.Event,
+) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
+    """Run one chat turn, auto-resuming on stall/crash/transient errors and rotating the conversation on context overflow.
+
+    Returns (result, conversation_id, recovery_notes). Cancelled runs are never retried.
+    """
+    from .. import main as _main
+
+    cur_prompt, cur_conv, ctx = prompt, conv, include_context
+    retries = rotations = session_resets = 0
+    notes: list[dict[str, Any]] = []
+    while True:
+        try:
+            res = _main.invoke_cli_agent_stream(
+                agent, role, cur_prompt,
+                include_context=ctx, permission_mode=permission_mode, model_override=model,
+                on_event=on_event, cancel_event=cancel_evt, conversation_id=cur_conv or None,
+            )
+        except Exception as exc:
+            res = {"status": "error", "output": str(exc), "error_text": str(exc), "exception": True, "run_id": 0, "conversation_id": cur_conv}
+        if res.get("conversation_id"):
+            cur_conv = str(res["conversation_id"])
+        if cancel_evt.is_set() or res.get("status") in ("success", "cancelled"):
+            return res, cur_conv, notes
+        kind = classify_failure(res)
+
+        if kind == "context_overflow" and rotations < _cfg.CHAT_MAX_ROTATIONS_PER_TURN:
+            rotations += 1
+            text = "[auto-rotated: context limit reached] Starting a fresh conversation with a handoff summary."
+            _push_job_event(job_id, {"type": "phase", "agent": agent, "text": text})
+            _push_job_event(job_id, {"type": "auto_rotate", "reason": "context_overflow", "text": text})
+            notes.append({"kind": "rotate", "reason": "context_overflow"})
+            cur_prompt = build_handoff_summary(session_id, _job_text_tail(job_id)) + "\n\nContinue where you left off."
+            cur_conv, ctx = "", True
+            continue
+
+        if kind == "session_lost" and cur_conv and session_resets < 1:
+            session_resets += 1
+            _push_job_event(job_id, {"type": "log", "text": "Previous CLI session expired; starting fresh context..."})
+            cur_prompt = f"{build_handoff_summary(session_id, _job_text_tail(job_id), 'session expired')}\n\nUSER MESSAGE:\n{cur_prompt}"
+            cur_conv, ctx = "", True
+            continue
+
+        if kind in _RETRYABLE_KINDS and retries < max(0, int(_cfg.CHAT_AUTO_RETRY_MAX)):
+            delay = _retry_delay(retries)
+            label = _RETRY_LABELS[kind]
+            if kind == "crash":
+                label += f" (exit {res.get('exit_code')})"
+            retries += 1
+            maxr = int(_cfg.CHAT_AUTO_RETRY_MAX)
+            text = f"[auto-resumed after {label}] retry {retries}/{maxr} in {int(delay)}s"
+            _push_job_event(job_id, {"type": "phase", "agent": agent, "text": text})
+            _push_job_event(job_id, {
+                "type": "auto_retry", "attempt": retries, "max": maxr, "reason": kind, "delay_s": delay, "text": text,
+            })
+            notes.append({"kind": "retry", "reason": kind, "attempt": retries, "delay_s": delay})
+            if cancel_evt.wait(delay):
+                res = {**res, "status": "cancelled", "output": f"{res.get('output') or ''}\n\n[auto-retry cancelled by user]".strip()}
+                return res, cur_conv, notes
+            if cur_conv:
+                cur_prompt = f"[auto-resumed after {label}] Continue where you left off."
+            continue
+        return res, cur_conv, notes
 
 
 def _on_watcher_triggered(watcher: dict[str, Any], reason: str) -> bool:
@@ -248,6 +437,7 @@ def _launch_chat_stream_job(
 ) -> str:
     from .. import main as _main
 
+    _prune_finished_jobs()
     job_id = uuid.uuid4().hex[:12]
     cancel_evt = threading.Event()
     now = time.monotonic()
@@ -282,6 +472,10 @@ def _launch_chat_stream_job(
             if header:
                 current_prompt = f"{header}\n\n{current_prompt}"
         current_conv = conversation_id or ""
+        if include_context and _rotation_pending(session_id, current_conv):
+            current_conv = ""
+            current_prompt = f"{build_handoff_summary(session_id, reason='context nearly full')}\n\n{current_prompt}"
+            _push_job_event(job_id, {"type": "phase", "agent": target_agent, "text": "[auto-rotated: context nearly full] fresh conversation with handoff summary"})
         current_role = role
         is_first = True
         pivot_injected = False
@@ -290,12 +484,16 @@ def _launch_chat_stream_job(
             nonlocal pivot_injected
             _push_job_event(job_id, evt)
             if evt.get("type") == "tool_use" and not pivot_injected:
-                loop_res = record_task_step(
-                    session_id,
-                    command=str(evt.get("detail") or ""),
-                    tool_name=str(evt.get("name") or ""),
-                    success=True,
-                )
+                try:
+                    loop_res = record_task_step(
+                        session_id,
+                        command=str(evt.get("detail") or ""),
+                        tool_name=str(evt.get("name") or ""),
+                        success=True,
+                    )
+                except Exception:
+                    log.exception("record_task_step failed")
+                    return
                 if loop_res.get("interrupt"):
                     pivot_injected = True
                     _push_job_event(job_id, {"type": "log", "text": loop_res["message"]})
@@ -321,44 +519,32 @@ def _launch_chat_stream_job(
                 "workflow_preset": workflow_preset,
             }
             res_status = "error"
+            rotate_next = False
             try:
-                res = _main.invoke_cli_agent_stream(
-                    target_agent,
-                    current_role,
-                    current_prompt,
+                res, current_conv, notes = _run_turn_with_recovery(
+                    job_id=job_id,
+                    session_id=session_id,
+                    agent=target_agent,
+                    role=current_role,
+                    prompt=current_prompt,
+                    conv=current_conv,
                     include_context=include_context,
                     permission_mode=permission_mode,
-                    model_override=model,
+                    model=model,
                     on_event=_handle_stream_event,
-                    cancel_event=cancel_evt,
-                    conversation_id=current_conv or None,
+                    cancel_evt=cancel_evt,
                 )
-                if (
-                    current_conv
-                    and res["status"] == "error"
-                    and not cancel_evt.is_set()
-                    and any(k in (res.get("output") or "").lower() for k in ("conversation", "session", "not found", "invalid"))
-                ):
-                    _push_job_event(job_id, {"type": "log", "text": "Previous CLI session expired; starting fresh context..."})
-                    current_conv = ""
-                    res = _main.invoke_cli_agent_stream(
-                        target_agent,
-                        current_role,
-                        current_prompt,
-                        include_context=True,
-                        permission_mode=permission_mode,
-                        model_override=model,
-                        on_event=_handle_stream_event,
-                        cancel_event=cancel_evt,
-                        conversation_id=None,
-                    )
                 res_status = res["status"]
-                if res.get("conversation_id"):
-                    current_conv = str(res["conversation_id"])
-                reply_text = res["output"]
-                plan_status = "proposed" if request_plan and res_status == "success" else "none"
+                if res.get("exception"):
+                    reply_text = f"[{target_agent.upper()} CLI unavailable/blocked: {res.get('output')}]"
+                    plan_status = "none"
+                    _push_job_event(job_id, {"type": "error", "text": str(res.get("output"))})
+                else:
+                    reply_text = res["output"]
+                    plan_status = "proposed" if request_plan and res_status == "success" else "none"
+                ctx_tokens = int(res.get("context_tokens") or 0)
                 meta.update({
-                    "source_run_id": res["run_id"],
+                    "source_run_id": res.get("run_id", 0),
                     "model": res.get("model", ""),
                     "duration_ms": res.get("duration_ms", 0),
                     "tokens_in": res.get("tokens_in", 0),
@@ -367,6 +553,17 @@ def _launch_chat_stream_job(
                     "run_status": res_status,
                     "conversation_id": current_conv,
                 })
+                if notes:
+                    meta["recovery"] = notes[-10:]
+                limit_tokens = int(_cfg.CHAT_CONTEXT_ROTATE_TOKENS)
+                if limit_tokens > 0 and res_status == "success" and ctx_tokens > limit_tokens:
+                    rotate_next = True
+                    meta["context_rotated"] = True
+                    meta["context_tokens"] = ctx_tokens
+                    _push_job_event(job_id, {
+                        "type": "phase", "agent": target_agent,
+                        "text": f"[auto-rotated: context at {ctx_tokens} tokens] next turn starts a fresh conversation with a handoff summary",
+                    })
                 if plan_status == "proposed":
                     meta["plan_text"] = reply_text
             except Exception as exc:
@@ -374,15 +571,7 @@ def _launch_chat_stream_job(
                 plan_status = "none"
                 _push_job_event(job_id, {"type": "error", "text": str(exc)})
 
-            with db_session() as conn:
-                cur2 = conn.execute(
-                    """
-                    INSERT INTO chat_messages (session_id, sender, content, plan_json, plan_status, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (session_id, target_agent, reply_text, json.dumps(meta), plan_status, utc_now()),
-                )
-                msg_row = dict(conn.execute("SELECT * FROM chat_messages WHERE id = ?", (cur2.lastrowid,)).fetchone())
+            msg_row = _insert_chat_message(session_id, target_agent, reply_text, meta, plan_status)
 
             next_msg: str | None = None
             if not cancel_evt.is_set():
@@ -392,19 +581,16 @@ def _launch_chat_stream_job(
                         next_msg = str(j["queued_messages"].pop(0))
                         j["conversation_id"] = current_conv
             if next_msg:
-                with db_session() as conn:
-                    conn.execute(
-                        """
-                        INSERT INTO chat_messages (session_id, sender, content, plan_json, plan_status, created_at)
-                        VALUES (?, 'user', ?, ?, 'none', ?)
-                        """,
-                        (session_id, next_msg, json.dumps({"direct_agent": target_agent}), utc_now()),
+                _insert_chat_message(session_id, "user", next_msg, {"direct_agent": target_agent})
+                if rotate_next:
+                    current_conv = ""
+                    current_prompt = f"{build_handoff_summary(session_id, reply_text)}\n\nDirect follow-up from user:\n{next_msg}"
+                else:
+                    current_prompt = (
+                        next_msg
+                        if current_conv
+                        else f"Previous response:\n{reply_text[:1500]}\n\nDirect follow-up from user:\n{next_msg}"
                     )
-                current_prompt = (
-                    next_msg
-                    if current_conv
-                    else f"Previous response:\n{reply_text[:1500]}\n\nDirect follow-up from user:\n{next_msg}"
-                )
                 is_first = False
                 continue
 
@@ -419,7 +605,7 @@ def _launch_chat_stream_job(
                 _drain_pending_watchers_for_session(session_id)
             break
 
-    threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=_guarded_worker(job_id, session_id, target_agent, worker), daemon=True).start()
     return job_id
 
 
@@ -770,7 +956,9 @@ def delegate_plan_async(msg_id: int, req: ChatDelegateReq | None = None) -> dict
         if final_job_status != "cancelled":
             _drain_pending_watchers_for_session(msg["session_id"])
 
-    threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(
+        target=_guarded_worker(job_id, str(msg["session_id"]), builder_agent, worker), daemon=True
+    ).start()
     return {"job_id": job_id, "msg_id": msg_id}
 
 
@@ -788,7 +976,10 @@ async def stream_chat_job(job_id: str) -> StreamingResponse:
                 job = CHAT_JOBS.get(job_id)
                 if not job:
                     break
-                events = job["events"][idx:]
+                dropped = int(job.get("events_dropped") or 0)
+                events = job["events"][max(0, idx - dropped):]
+                if idx < dropped:
+                    idx = dropped  # events trimmed away while this client was behind
                 status = job["status"]
             for evt in events:
                 idx += 1
@@ -825,7 +1016,7 @@ def list_active_chat_jobs(session_id: str | None = None) -> list[dict[str, Any]]
                 "idle_s": idle_s,
                 "stalled": idle_s >= 45.0,
                 "last_action": j.get("last_action") or "Running...",
-                "event_count": len(j.get("events") or []),
+                "event_count": int(j.get("events_dropped") or 0) + len(j.get("events") or []),
                 "conversation_id": j.get("conversation_id") or "",
                 "queued_count": len(j.get("queued_messages") or []),
             })
@@ -1004,3 +1195,77 @@ def delegate_plan_to_claude(msg_id: int) -> dict[str, Any]:
         "claude_output": build_out,
         "audit_output": audit_out,
     }
+
+
+def recover_interrupted_chat_jobs() -> dict[str, int]:
+    """Call once at startup. Chat jobs live in memory, so after a restart any turn that was mid-flight is gone.
+
+    Recent sessions whose last message is an unanswered user message (and any rows stuck in a 'running'/'streaming'
+    plan_status) get a clear "interrupted" reply, so the UI stops waiting and the user can just say "continue".
+    Never raises.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    out = {"interrupted_sessions": 0, "fixed_rows": 0}
+    try:
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=max(1, int(_cfg.CHAT_RECOVERY_WINDOW_H)))
+        with db_session() as conn:
+            stuck = conn.execute(
+                "SELECT id, plan_json FROM chat_messages WHERE plan_status IN ('running', 'streaming')"
+            ).fetchall()
+            for r in stuck:
+                try:
+                    meta = json.loads(r["plan_json"] or "{}")
+                except Exception:
+                    meta = {}
+                meta["interrupted"] = True
+                conn.execute(
+                    "UPDATE chat_messages SET plan_status = 'none', plan_json = ? WHERE id = ?", (json.dumps(meta), r["id"])
+                )
+                out["fixed_rows"] += 1
+            conn.execute("UPDATE agent_runs SET status = 'interrupted' WHERE status IN ('running', 'streaming')")
+            last_rows = conn.execute(
+                """
+                SELECT m.id, m.session_id, m.sender, m.content, m.created_at FROM chat_messages m
+                JOIN (SELECT session_id, MAX(id) AS mid FROM chat_messages GROUP BY session_id) t ON m.id = t.mid
+                WHERE m.sender = 'user'
+                """
+            ).fetchall()
+        for row in last_rows:
+            try:
+                created = datetime.fromisoformat(str(row["created_at"]))
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=timezone.utc)
+                if created < cutoff:
+                    continue
+            except Exception:
+                continue
+            sid = str(row["session_id"])
+            with db_session() as conn:
+                prev = conn.execute(
+                    "SELECT sender, plan_json FROM chat_messages WHERE session_id = ? AND sender != 'user' ORDER BY id DESC LIMIT 10",
+                    (sid,),
+                ).fetchall()
+            agent = str(prev[0]["sender"]) if prev else "agy"
+            conv = ""
+            for pr in prev:
+                try:
+                    pm = json.loads(pr["plan_json"] or "{}")
+                except Exception:
+                    continue
+                if pm.get("context_rotated"):
+                    break
+                if pm.get("conversation_id"):
+                    conv = str(pm["conversation_id"])
+                    break
+            _insert_chat_message(
+                sid,
+                agent,
+                "[Interrupted: the Lab backend restarted while this reply was being written. "
+                "Nothing was lost on disk, but this turn did not finish. Send \"continue\" to pick up where it left off.]",
+                {"interrupted": True, "run_status": "interrupted", "conversation_id": conv},
+            )
+            out["interrupted_sessions"] += 1
+    except Exception:
+        log.exception("recover_interrupted_chat_jobs failed")
+    return out

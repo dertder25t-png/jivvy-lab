@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""labctl - small CLI for the Jivvy lab API (standard library only).
+
+Base URL from env JIVVY_API (default http://127.0.0.1:8420).
+Every request has a hard timeout; if the API is down the command prints an
+error and exits non-zero. Use --json for raw output.
+
+Examples:
+  python3 backend/labctl.py status
+  python3 backend/labctl.py exp create --title "My run" --args --iterations 100
+  python3 backend/labctl.py wait exp 44 --until done --max 240
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+BASE = os.environ.get("JIVVY_API", "http://127.0.0.1:8420").rstrip("/")
+TIMEOUT = 20  # seconds per request (<= 30)
+WAIT_HARD_MAX = 240  # never wait longer than this (20 min silence limit)
+
+
+class LabError(Exception):
+    pass
+
+
+def api(method: str, path: str, body=None, params=None):
+    url = BASE + path
+    if params:
+        q = {k: v for k, v in params.items() if v is not None}
+        if q:
+            url += "?" + urllib.parse.urlencode(q)
+    data = None
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            raw = r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:500]
+        try:
+            detail = json.loads(detail).get("detail", detail)
+        except Exception:
+            pass
+        raise LabError(f"HTTP {e.code} from {method} {path}: {detail}")
+    except (urllib.error.URLError, OSError, TimeoutError) as e:
+        reason = getattr(e, "reason", e)
+        raise LabError(f"lab API unreachable at {BASE} ({reason}). Is the jivvy-lab service running?")
+    try:
+        return json.loads(raw) if raw else {}
+    except ValueError:
+        raise LabError(f"non-JSON response from {path}: {raw[:200]}")
+
+
+def clip(s, n=80):
+    s = " ".join(str(s if s is not None else "").split())
+    return s if len(s) <= n else s[: n - 3] + "..."
+
+
+def emit(args, data, text_fn):
+    if getattr(args, "json", False):
+        print(json.dumps(data, indent=2))
+    else:
+        text_fn(data)
+
+
+# ---------- commands ----------
+
+def cmd_health(a):
+    d = api("GET", "/api/health")
+    def t(d):
+        tools = d.get("cli_tools", {})
+        print(f"health: {d.get('status')}  api={BASE}")
+        print("cli tools: " + ", ".join(f"{k}={'ok' if v.get('installed') else 'MISSING'}" for k, v in tools.items()))
+    emit(a, d, t)
+
+
+def cmd_status(a):
+    health = api("GET", "/api/health")
+    tel = api("GET", "/api/telemetry")
+    exps = api("GET", "/api/experiments")
+    watchers = api("GET", "/api/watchers")
+    data = {"health": health.get("status"), "telemetry": tel, "experiments": exps, "watchers": watchers}
+    def t(_):
+        running = [e for e in exps if e["status"] == "running"]
+        queued = [e for e in exps if e["status"] in ("queued", "approved", "draft", "paused")]
+        alerts = tel.get("unresolved_alerts", [])
+        en = [w for w in watchers if w.get("enabled")]
+        g = tel.get("egpu", {})
+        print(f"health={health.get('status')}  mode={tel.get('resource_mode')}  api={BASE}")
+        print(f"GPU: {g.get('status')} present={g.get('present')} busy={g.get('gpu_busy_percent')}% "
+              f"vram={g.get('vram_used_mb')}/{g.get('vram_total_mb')}MB  "
+              f"RAM={tel.get('ram', {}).get('percent')}%  CPU~{tel.get('cpu', {}).get('percent_est')}%")
+        print(f"running ({len(running)}):")
+        for e in running:
+            print(f"  #{e['id']} {clip(e['title'], 70)}  {limits_line(e)}")
+        print(f"queued/draft/paused ({len(queued)}):")
+        for e in queued[:8]:
+            print(f"  #{e['id']} [{e['status']}] {clip(e['title'], 70)}")
+        print(f"unresolved alerts ({len(alerts)}):")
+        for x in alerts[:5]:
+            print(f"  !{x['id']} {x['severity']} {x['event_type']}: {clip(x['message'], 70)}")
+        print(f"enabled watchers ({len(en)}):")
+        for w in en:
+            print(f"  w{w['id']} {clip(w['name'], 40)} [{w['watch_type']}/{w['interval_s']}s]")
+    emit(a, data, t)
+
+
+def parse_duration(v):
+    """'90m', '6h', '2d', '45s' or plain seconds -> int seconds. 0 = none."""
+    t = str(v).strip().lower()
+    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+    try:
+        n = float(t[:-1]) * mult[t[-1]] if t and t[-1] in mult else float(t)
+    except ValueError:
+        raise LabError(f"bad duration '{v}' (use e.g. 90m, 6h, 2d, 3600 or 0 for none)")
+    return int(n)
+
+
+def fmt_dur(sec):
+    if sec is None:
+        return "-"
+    if sec == 0:
+        return "none"
+    sec = int(sec)
+    d, r = divmod(sec, 86400); h, r = divmod(r, 3600); m, r = divmod(r, 60)
+    parts = [f"{d}d" if d else "", f"{h}h" if h else "", f"{m}m" if m else "", f"{r}s" if r and not (d or h) else ""]
+    return "".join(parts) or "0s"
+
+
+def limits_line(e):
+    el = e.get("elapsed_s")
+    return (f"elapsed={fmt_dur(el) if el is not None else '-'}  max_runtime={fmt_dur(e.get('effective_max_runtime_s'))}"
+            f"  stall_timeout={fmt_dur(e.get('effective_stall_timeout_s'))}")
+
+
+def exp_row(e):
+    return f"#{e['id']} [{e['status']}] p{e.get('priority')} {clip(e['title'], 70)}"
+
+
+def cmd_exp(a):
+    s = a.sub
+    if s == "list":
+        d = api("GET", "/api/experiments")
+        if a.status:
+            d = [e for e in d if e["status"] == a.status]
+        d = d[: a.limit]
+        emit(a, d, lambda d: [print(exp_row(e)) for e in d] or None)
+    elif s == "show":
+        d = next((e for e in api("GET", "/api/experiments") if e["id"] == a.id), None)
+        if not d:
+            raise LabError(f"experiment {a.id} not found")
+        def t(e):
+            for k in ("id", "title", "status", "hypothesis", "script_path", "args_json", "priority",
+                      "use_egpu", "compute_budget_s", "effective_max_runtime_s", "effective_stall_timeout_s", "elapsed_s", "limits_note", "locked", "git_commit", "created_at",
+                      "started_at", "finished_at", "error_message", "negative_result_notes", "metrics_json"):
+                print(f"{k}: {clip(e.get(k), 300)}")
+            print("limits: " + limits_line(e) + "  (change: labctl exp limits ID --max-runtime 6h --reason ...)")
+        emit(a, d, t)
+    elif s == "create":
+        if a.file:
+            body = json.load(open(a.file) if a.file != "-" else sys.stdin)
+        else:
+            if not a.title:
+                raise LabError("--title or --file required")
+            body = {"title": a.title, "hypothesis": a.hypothesis, "script_path": a.script,
+                    "args": a.args or [], "priority": a.priority, "use_egpu": not a.no_egpu,
+                    "compute_budget_s": a.budget}
+            if a.max_runtime is not None:
+                body["max_runtime_s"] = parse_duration(a.max_runtime)
+            if a.stall_timeout is not None:
+                body["stall_timeout_s"] = parse_duration(a.stall_timeout)
+            if a.limits_reason:
+                body["limits_reason"] = a.limits_reason
+            if a.spec:
+                body["spec"] = json.loads(a.spec)
+        d = api("POST", "/api/experiments", body)
+        emit(a, d, lambda e: print("created " + exp_row(e)))
+    elif s == "limits":
+        body = {"reason": a.reason}
+        if a.max_runtime is not None:
+            body["max_runtime_s"] = parse_duration(a.max_runtime)
+        if a.stall_timeout is not None:
+            body["stall_timeout_s"] = parse_duration(a.stall_timeout)
+        d = api("PATCH", f"/api/experiments/{a.id}/limits", body)
+        emit(a, d, lambda e: print(f"limits updated on #{a.id}: " + limits_line(e)))
+    elif s in ("approve", "start", "pause", "resume", "cancel"):
+        body = {"approved_by": a.by} if s == "approve" else None
+        d = api("POST", f"/api/experiments/{a.id}/{s}", body)
+        emit(a, d, lambda e: print(f"{s} ok: " + (exp_row(e) if isinstance(e, dict) and "title" in e else json.dumps(e)[:200])))
+    elif s == "logs":
+        d = api("GET", f"/api/experiments/{a.id}/logs")
+        lines = d.get("log", "").splitlines()[-a.tail:]
+        emit(a, {"log": "\n".join(lines)}, lambda _: print("\n".join(lines) if lines else "(no log yet)"))
+    elif s == "note":
+        d = api("POST", f"/api/experiments/{a.id}/notes", {"negative_result_notes": " ".join(a.text)})
+        emit(a, d, lambda _: print(f"note saved on #{a.id}"))
+
+
+def cmd_watch(a):
+    s = a.sub
+    if s == "list":
+        d = api("GET", "/api/watchers")
+        def t(d):
+            for w in d:
+                print(f"w{w['id']} {'on ' if w['enabled'] else 'off'} {clip(w['name'], 40)} "
+                      f"[{w['watch_type']} target={clip(w['target'], 30)} every {w['interval_s']}s agent={w['agent']}]")
+            if not d:
+                print("(no watchers)")
+        emit(a, d, t)
+    elif s == "add":
+        body = {"name": a.name, "watch_type": a.type, "target": a.target, "trigger_pattern": a.pattern,
+                "agent": a.agent, "session_id": a.session, "prompt": a.prompt,
+                "interval_s": a.interval, "oneshot": a.oneshot}
+        d = api("POST", "/api/watchers", body)
+        emit(a, d, lambda w: print(f"watcher w{w['id']} added ({w['watch_type']}, every {w['interval_s']}s)"))
+    elif s == "rm":
+        d = api("DELETE", f"/api/watchers/{a.id}")
+        emit(a, d, lambda _: print(f"watcher w{a.id} removed"))
+    elif s == "trigger":
+        d = api("POST", f"/api/watchers/{a.id}/trigger")
+        emit(a, d, lambda d: print(f"watcher w{a.id} triggered (queued={d.get('queued')})"))
+
+
+def cmd_alerts(a):
+    if a.check:
+        api("POST", "/api/watchdog/check")
+    if a.resolve is not None:
+        d = api("POST", f"/api/watchdog/resolve/{a.resolve}")
+        emit(a, d, lambda _: print(f"alert {a.resolve} resolved"))
+        return
+    d = api("GET", "/api/watchdog")
+    if not a.all:
+        d = [x for x in d if not x["resolved"]]
+    def t(d):
+        for x in d:
+            print(f"!{x['id']} {x['severity']} {x['event_type']} {x['created_at'][:19]}: {clip(x['message'], 90)}"
+                  + (" [resolved]" if x["resolved"] else ""))
+        if not d:
+            print("no unresolved alerts")
+    emit(a, d, t)
+
+
+def mem_row(m):
+    return f"m{m['id']} [{m['category']}/{m['status']}] {clip(m['title'], 60)} - {clip(m['summary'], 100)}"
+
+
+def cmd_memory(a):
+    s = a.sub
+    if s in ("list", "search"):
+        params = {"category": getattr(a, "category", None), "limit": a.limit,
+                  "q": a.text if s == "search" else None,
+                  "status": None if getattr(a, "all", False) else None}
+        d = api("GET", "/api/memory", params=params)
+        if not getattr(a, "all", False):
+            d = [m for m in d if m["status"] != "archived"]
+        def t(d):
+            for m in d:
+                print(mem_row(m))
+            if not d:
+                print("(no memory entries)")
+        emit(a, d, t)
+    elif s == "add":
+        body = {"category": a.category, "title": a.title, "summary": a.summary, "status": a.status,
+                "tags": a.tags or [], "evidence": a.evidence}
+        d = api("POST", "/api/memory", body)
+        emit(a, d, lambda m: print(("updated existing " if m.get("deduped") else "added ") + mem_row(m)))
+    elif s == "update":
+        body = {k: v for k, v in {"status": a.status, "summary": a.summary, "evidence": a.evidence,
+                                  "title": a.title, "category": a.category, "tags": a.tags}.items() if v is not None}
+        if not body:
+            raise LabError("nothing to update (use --status/--summary/--title/--category/--tags/--evidence)")
+        d = api("PATCH", f"/api/memory/{a.id}", body)
+        emit(a, d, lambda m: print("updated " + mem_row(m)))
+    elif s == "rm":
+        d = api("DELETE", f"/api/memory/{a.id}")
+        emit(a, d, lambda _: print(f"memory m{a.id} deleted"))
+    elif s == "prune":
+        d = api("POST", "/api/memory/prune", params={"max_active": a.max_active})
+        emit(a, d, lambda d: print(f"archived {d['archived']}, active now {d['active_remaining']} (cap {d['cap']})"))
+
+
+def cmd_wait(a):
+    mx = max(1, min(a.max, WAIT_HARD_MAX))
+    want = {"done": ("completed", "failed", "cancelled"), "running": ("running",)}[a.until]
+    start = time.time()
+    last_print = -999.0
+    status = "?"
+    while True:
+        e = next((x for x in api("GET", "/api/experiments") if x["id"] == a.id), None)
+        if not e:
+            raise LabError(f"experiment {a.id} not found")
+        status = e["status"]
+        el = time.time() - start
+        if status in want or (a.until == "running" and status in ("completed", "failed", "cancelled")):
+            msg = f"exp #{a.id} reached status '{status}' after {int(el)}s"
+            emit(a, {"id": a.id, "status": status, "waited_s": int(el), "reached": True}, lambda _: print(msg))
+            return 0 if status != "failed" else 2
+        if el + a.poll >= mx:
+            msg = f"timeout after {int(el)}s: exp #{a.id} still '{status}' (max {mx}s). Re-run wait or use a watcher."
+            emit(a, {"id": a.id, "status": status, "waited_s": int(el), "reached": False}, lambda _: print(msg))
+            return 3
+        if el - last_print >= 30 or last_print < 0:
+            print(f"[{int(el)}s] exp #{a.id} status={status}", flush=True)
+            last_print = el
+        time.sleep(a.poll)
+
+
+def cmd_telemetry(a):
+    d = api("GET", "/api/telemetry")
+    def t(d):
+        g = d.get("egpu", {})
+        print(f"mode={d.get('resource_mode')} egpu={g.get('status')} busy={g.get('gpu_busy_percent')}% "
+              f"vram={g.get('vram_used_mb')}/{g.get('vram_total_mb')}MB")
+        print(f"RAM {d['ram'].get('used_mb')}/{d['ram'].get('total_mb')}MB ({d['ram'].get('percent')}%)  "
+              f"CPU load1m={d['cpu'].get('load_1m')} (~{d['cpu'].get('percent_est')}%)")
+        print("temps: " + json.dumps(d.get("temps", {}))[:200])
+    emit(a, d, t)
+
+
+def cmd_gpu_recover(a):
+    d = api("POST", "/api/hardware/egpu-recover")
+    emit(a, d, lambda d: print(json.dumps(d)[:600]))
+
+
+def cmd_git(a):
+    d = api("GET", "/api/git/history", params={"limit": a.n})
+    def t(d):
+        for c in d:
+            h = c.get("hash") or c.get("commit_hash") or ""
+            print(f"{h[:8]} {clip(c.get('message') or c.get('subject') or '', 90)}")
+    emit(a, d, t)
+
+
+# ---------- parser ----------
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="labctl", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Control the Jivvy lab via its API. Add --json to any command for raw JSON.\n"
+                    "Base URL: env JIVVY_API (default http://127.0.0.1:8420).",
+        epilog="Examples:\n  labctl status\n  labctl exp logs 44 --tail 30\n  labctl wait exp 44 --until done --max 240")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", help="raw JSON output")
+    sp = p.add_subparsers(dest="cmd", required=True)
+
+    def add(name, help_, example, parent=sp):
+        x = parent.add_parser(name, parents=[common], help=help_, description=help_ + "\n\nExample:\n  " + example,
+                              formatter_class=argparse.RawDescriptionHelpFormatter)
+        return x
+
+    add("health", "API health and CLI tool availability", "labctl health").set_defaults(fn=cmd_health)
+    add("status", "one-screen lab summary", "labctl status").set_defaults(fn=cmd_status)
+
+    e = add("exp", "experiment commands", "labctl exp list --status running")
+    es = e.add_subparsers(dest="sub", required=True)
+    x = add("list", "list experiments (newest first)", "labctl exp list --status running --limit 10", es)
+    x.add_argument("--status"); x.add_argument("--limit", type=int, default=20)
+    x = add("show", "show one experiment", "labctl exp show 44", es); x.add_argument("id", type=int)
+    x = add("create", "create a draft experiment", 'labctl exp create --title "Run A" --hypothesis "..." --args --iterations 100\n  labctl exp create --file exp.json', es)
+    x.add_argument("--file", help="JSON file ('-' for stdin) with the POST /api/experiments body")
+    x.add_argument("--title"); x.add_argument("--hypothesis", default="")
+    x.add_argument("--script", default="experiments/baseline_benchmark.py")
+    x.add_argument("--args", nargs=argparse.REMAINDER, help="script args (put last)")
+    x.add_argument("--spec", help="spec JSON string"); x.add_argument("--priority", type=int, default=5)
+    x.add_argument("--budget", type=int, default=300, help="compute_budget_s")
+    x.add_argument("--no-egpu", action="store_true")
+    x.add_argument("--max-runtime", help="runtime cap, e.g. 90m, 6h, 2d or seconds; 0 = no cap (default: --budget)")
+    x.add_argument("--stall-timeout", help="kill after this long with no log output, e.g. 2h; 0 = never (default: global)")
+    x.add_argument("--limits-reason", default="", help="why you chose these limits")
+    for name in ("approve", "start", "pause", "resume", "cancel"):
+        x = add(name, f"{name} an experiment", f"labctl exp {name} 44", es); x.add_argument("id", type=int)
+        if name == "approve":
+            x.add_argument("--by", default="researcher")
+    x = add("limits", "change time limits of an experiment (also while running)", 'labctl exp limits 44 --max-runtime 6h --stall-timeout 0 --reason "4 tests share the GPU, ~3x slower"', es)
+    x.add_argument("id", type=int); x.add_argument("--max-runtime"); x.add_argument("--stall-timeout")
+    x.add_argument("--reason", required=True)
+    x = add("logs", "tail an experiment log", "labctl exp logs 44 --tail 50", es)
+    x.add_argument("id", type=int); x.add_argument("--tail", type=int, default=40)
+    x = add("note", "save a (negative-result) note on an experiment", 'labctl exp note 44 "no gain over baseline"', es)
+    x.add_argument("id", type=int); x.add_argument("text", nargs="+")
+    e.set_defaults(fn=cmd_exp)
+
+    w = add("watch", "watcher commands", "labctl watch list")
+    ws = w.add_subparsers(dest="sub", required=True)
+    add("list", "list watchers", "labctl watch list", ws)
+    x = add("add", "add a watcher", 'labctl watch add --name "exp44 done" --type experiment --target 44 --interval 60 --prompt "Summarise exp 44 result" --oneshot', ws)
+    x.add_argument("--name", required=True)
+    x.add_argument("--type", default="periodic", choices=["log_file", "experiment", "periodic"])
+    x.add_argument("--target", default=""); x.add_argument("--pattern", default="", help="trigger_pattern")
+    x.add_argument("--interval", type=int, default=60, help="seconds (min 10)")
+    x.add_argument("--prompt", required=True); x.add_argument("--agent", default="agy", choices=["agy", "claude", "gemini"])
+    x.add_argument("--session", default="default"); x.add_argument("--oneshot", action="store_true")
+    for name in ("rm", "trigger"):
+        x = add(name, f"{name} a watcher", f"labctl watch {name} 3", ws); x.add_argument("id", type=int)
+    w.set_defaults(fn=cmd_watch)
+
+    x = add("alerts", "list unresolved watchdog alerts", "labctl alerts --check\n  labctl alerts --resolve 60")
+    x.add_argument("--resolve", type=int, metavar="ID"); x.add_argument("--check", action="store_true", help="run a watchdog check first")
+    x.add_argument("--all", action="store_true", help="include resolved"); x.set_defaults(fn=cmd_alerts)
+
+    m = add("memory", "research memory commands", "labctl memory search vulkan")
+    ms = m.add_subparsers(dest="sub", required=True)
+    x = add("list", "list memory (newest first, archived hidden)", "labctl memory list --category discovery --limit 20", ms)
+    x.add_argument("--category"); x.add_argument("--limit", type=int, default=20); x.add_argument("--all", action="store_true", help="include archived")
+    x = add("search", "search title/summary/evidence", "labctl memory search vulkan", ms)
+    x.add_argument("text"); x.add_argument("--limit", type=int, default=20); x.add_argument("--all", action="store_true")
+    x = add("add", "add (or update same category+title)", 'labctl memory add --category discovery --title "T" --summary "S"', ms)
+    x.add_argument("--category", required=True, help="paper|discovery|idea|failed_approach|hypothesis|next_step")
+    x.add_argument("--title", required=True); x.add_argument("--summary", required=True)
+    x.add_argument("--status", default="active"); x.add_argument("--tags", nargs="*"); x.add_argument("--evidence", default="")
+    x = add("update", "update a memory entry", 'labctl memory update 12 --status archived', ms)
+    x.add_argument("id", type=int)
+    for f in ("status", "summary", "evidence", "title", "category"):
+        x.add_argument("--" + f)
+    x.add_argument("--tags", nargs="*")
+    x = add("rm", "delete a memory entry (prefer update --status archived)", "labctl memory rm 12", ms); x.add_argument("id", type=int)
+    x = add("prune", "archive oldest non-pinned entries beyond the cap", "labctl memory prune --max-active 300", ms)
+    x.add_argument("--max-active", type=int, default=None)
+    m.set_defaults(fn=cmd_memory)
+
+    x = add("wait", "poll an experiment (max 240s per call)", "labctl wait exp 44 --until done --max 240")
+    x.add_argument("what", choices=["exp"]); x.add_argument("id", type=int)
+    x.add_argument("--until", choices=["done", "running"], default="done")
+    x.add_argument("--max", type=int, default=240, help="seconds, capped at 240")
+    x.add_argument("--poll", type=float, default=5.0); x.set_defaults(fn=cmd_wait)
+
+    add("telemetry", "hardware telemetry snapshot", "labctl telemetry").set_defaults(fn=cmd_telemetry)
+    add("gpu-recover", "try to recover the eGPU", "labctl gpu-recover").set_defaults(fn=cmd_gpu_recover)
+    g = add("git", "git history", "labctl git log -n 10"); gs = g.add_subparsers(dest="sub", required=True)
+    x = add("log", "recent commits", "labctl git log -n 10", gs); x.add_argument("-n", type=int, default=10)
+    g.set_defaults(fn=cmd_git)
+    return p
+
+
+def main(argv=None) -> int:
+    a = build_parser().parse_args(argv)
+    try:
+        r = a.fn(a)
+        return r or 0
+    except LabError as e:
+        print(f"labctl error: {e}", file=sys.stderr)
+        return 1
+    except (json.JSONDecodeError, OSError) as e:
+        print(f"labctl error: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -3,6 +3,25 @@ import { useEffect, useState } from 'react';
 import { api, downloadFile } from '../api';
 import type { BrainSessionSummary, Experiment } from '../types';
 
+function parseDur(v: string): number | undefined {
+  const t = v.trim().toLowerCase();
+  const m = t.match(/^(\d+(?:\.\d+)?)([smhd]?)$/);
+  if (!m) return undefined;
+  const mult: Record<string, number> = { '': 1, s: 1, m: 60, h: 3600, d: 86400 };
+  return Math.round(Number(m[1]) * mult[m[2]]);
+}
+
+function fmtDur(sec?: number | null): string {
+  if (sec === undefined || sec === null) return '-';
+  if (sec === 0) return 'none';
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (h >= 24) return `${Math.floor(h / 24)}d ${h % 24}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m`;
+  return `${sec}s`;
+}
+
 export function ExperimentsView() {
   const [subTab, setSubTab] = useState<'runs' | 'thinking'>('runs');
   const [experiments, setExperiments] = useState<Experiment[]>([]);
@@ -12,6 +31,8 @@ export function ExperimentsView() {
   const [scriptPath, setScriptPath] = useState('experiments/baseline_benchmark.py');
   const [argsText, setArgsText] = useState('--iterations 25000 --dim 64 --seed 42');
   const [budgetS, setBudgetS] = useState(300);
+  const [maxRuntime, setMaxRuntime] = useState('');
+  const [stallTimeout, setStallTimeout] = useState('');
   const [useEgpu, setUseEgpu] = useState(true);
   const [error, setError] = useState('');
   const [logView, setLogView] = useState<{ id: number; text: string } | null>(null);
@@ -64,6 +85,8 @@ export function ExperimentsView() {
           spec: { evaluator: 'python_controller', strict_integrity: true },
           compute_budget_s: Number(budgetS) || 300,
           use_egpu: useEgpu,
+          max_runtime_s: parseDur(maxRuntime),
+          stall_timeout_s: parseDur(stallTimeout),
         }),
       });
       setTitle('');
@@ -327,6 +350,24 @@ export function ExperimentsView() {
                 className="w-20 rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs text-zinc-100"
               />
             </label>
+            <label className="flex items-center gap-1.5" title="Optional runtime cap, e.g. 90m, 6h, 2d. 0 = no cap. Blank = budget.">
+              <span>Max runtime:</span>
+              <input
+                value={maxRuntime}
+                onChange={(e) => setMaxRuntime(e.target.value)}
+                placeholder="e.g. 6h"
+                className="w-20 rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs text-zinc-100"
+              />
+            </label>
+            <label className="flex items-center gap-1.5" title="Optional: kill after this long with no log output. 0 = never. Blank = global default.">
+              <span>Stall timeout:</span>
+              <input
+                value={stallTimeout}
+                onChange={(e) => setStallTimeout(e.target.value)}
+                placeholder="e.g. 2h"
+                className="w-20 rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs text-zinc-100"
+              />
+            </label>
             <label className="flex items-center gap-1.5">
               <input type="checkbox" checked={useEgpu} onChange={(e) => setUseEgpu(e.target.checked)} />
               <span>Prefer eGPU</span>
@@ -433,6 +474,11 @@ export function ExperimentsView() {
                   <span>{exp.script_path}</span>
                   {exp.spec_hash && <span>spec:{exp.spec_hash.slice(0, 10)}</span>}
                   {exp.git_commit && <span>git:{exp.git_commit}</span>}
+                </div>
+                <div className="mt-1 flex flex-wrap gap-3 text-[11px] font-mono text-zinc-500" title={exp.limits_note || ''}>
+                  {exp.status === 'running' && <span>elapsed {fmtDur(exp.elapsed_s)}</span>}
+                  <span>max runtime {fmtDur(exp.effective_max_runtime_s ?? exp.compute_budget_s)}</span>
+                  <span>stall timeout {fmtDur(exp.effective_stall_timeout_s)}</span>
                 </div>
               </div>
 

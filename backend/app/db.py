@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
@@ -176,9 +177,83 @@ def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_def: s
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
 
 
+def effective_limits(exp: dict[str, Any]) -> tuple[int, int | None]:
+    """(max runtime s, stall timeout s). 0 = unlimited. stall None = use the global JIVVY_STALL_S."""
+    mr = exp.get("max_runtime_s")
+    runtime = int(exp.get("compute_budget_s") or 0) if mr is None else int(mr)
+    st = exp.get("stall_timeout_s")
+    return runtime, (None if st is None else int(st))
+
+
+def decorate_experiment(row: Any) -> dict[str, Any]:
+    d = dict(row)
+    runtime, stall = effective_limits(d)
+    if stall is None:
+        try:
+            stall = int(float(os.environ.get("JIVVY_STALL_S", "7200")))
+        except ValueError:
+            stall = 7200
+    d["effective_max_runtime_s"] = runtime
+    d["effective_stall_timeout_s"] = stall
+    d["limits_note"] = d.get("limits_note") or ""
+    elapsed = None
+    if d.get("status") == "running" and d.get("started_at"):
+        try:
+            elapsed = int((datetime.now(timezone.utc) - datetime.fromisoformat(d["started_at"])).total_seconds())
+        except Exception:
+            pass
+    d["elapsed_s"] = elapsed
+    return d
+
+
+MEMORY_TITLE_MAX = 200
+MEMORY_SUMMARY_MAX = 1500
+MEMORY_LIST_DEFAULT = 100
+MEMORY_LIST_MAX = 200
+# status values: 'active' (default), 'archived' (kept, hidden from context). Pin = tag "pinned".
+
+
+def memory_max_active() -> int:
+    try:
+        return max(1, int(os.environ.get("JIVVY_MEMORY_MAX_ACTIVE", "300")))
+    except ValueError:
+        return 300
+
+
+def clip_text(text: str | None, limit: int) -> str:
+    text = (text or "").strip()
+    return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
+
+
+def prune_memory(conn: sqlite3.Connection, cap: int | None = None) -> dict[str, int]:
+    """Archive (never delete) the oldest non-pinned active entries beyond `cap`.
+
+    Pinned = active entry whose tags_json contains "pinned"; it is never archived.
+    """
+    cap = cap or memory_max_active()
+    total = conn.execute("SELECT COUNT(*) FROM research_memory WHERE status = 'active'").fetchone()[0]
+    excess = max(0, total - cap)
+    ids: list[int] = []
+    if excess:
+        rows = conn.execute(
+            "SELECT id FROM research_memory WHERE status = 'active' AND tags_json NOT LIKE '%\"pinned\"%' "
+            "ORDER BY updated_at ASC, id ASC LIMIT ?",
+            (excess,),
+        ).fetchall()
+        ids = [r["id"] for r in rows]
+    now = utc_now()
+    for i in ids:
+        conn.execute("UPDATE research_memory SET status = 'archived', updated_at = ? WHERE id = ?", (now, i))
+    return {"archived": len(ids), "active_remaining": total - len(ids), "cap": cap}
+
+
 def init_db(db_path: Path | None = None) -> None:
     with db_session(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_memory_cat_title ON research_memory (category, title)")
+        _ensure_column(conn, "experiments", "max_runtime_s", "INTEGER")
+        _ensure_column(conn, "experiments", "stall_timeout_s", "INTEGER")
+        _ensure_column(conn, "experiments", "limits_note", "TEXT DEFAULT ''")
         _ensure_column(conn, "agent_runs", "model", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "agent_runs", "cache_read_tokens", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "agent_runs", "cache_creation_tokens", "INTEGER NOT NULL DEFAULT 0")

@@ -103,6 +103,8 @@ export default function App() {
           {TABS.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
+              type="button"
+              aria-current={tab === id ? 'page' : undefined}
               onClick={() => setTab(id)}
               className={`flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
                 tab === id

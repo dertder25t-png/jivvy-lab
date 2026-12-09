@@ -312,6 +312,14 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
+  const reconnectRef = useRef<{ attempts: number; timer: ReturnType<typeof setTimeout> | null }>({
+    attempts: 0,
+    timer: null,
+  });
+  const sessionRef = useRef(sessionId);
+  sessionRef.current = sessionId;
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -424,13 +432,20 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
   }
 
   const attachStream = useCallback(
-    (jobId: string, targetSession: string) => {
+    (jobId: string, targetSession: string, isReconnect = false): void => {
       eventSourceRef.current?.close();
       setActiveJobId(jobId);
-      setLiveEvents([]);
-      setLivePreview('');
-      setLivePhase('Connecting...');
-      setElapsedS(0);
+      if (!isReconnect) {
+        reconnectRef.current.attempts = 0;
+        setLiveEvents([]);
+        setLivePreview('');
+        setElapsedS(0);
+      } else {
+        // The server replays events on reconnect; reset to avoid duplicated text.
+        setLiveEvents([]);
+        setLivePreview('');
+      }
+      setLivePhase(isReconnect ? 'Reconnected, catching up...' : 'Connecting...');
       setLiveIdleS(0);
       setLiveStalled(false);
 
@@ -438,6 +453,7 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
       eventSourceRef.current = es;
 
       es.onmessage = (ev) => {
+        reconnectRef.current.attempts = 0;
         try {
           const parsed = JSON.parse(ev.data) as LiveEvent;
           if (parsed.type === 'heartbeat') {
@@ -494,10 +510,39 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
 
       es.onerror = () => {
         es.close();
-        eventSourceRef.current = null;
-        setActiveJobId(null);
-        loadSession(targetSession).catch(() => {});
-        refreshActiveJobs().catch(() => {});
+        if (eventSourceRef.current === es) eventSourceRef.current = null;
+        if (reconnectRef.current.timer) clearTimeout(reconnectRef.current.timer);
+        const attempt = reconnectRef.current.attempts + 1;
+        reconnectRef.current.attempts = attempt;
+        setLivePhase(attempt <= 6 ? `Connection lost, reconnecting (${attempt}/6)...` : 'Connection lost');
+        const give_up = () => {
+          setActiveJobId(null);
+          setLivePhase('');
+          setError('Lost connection to the live stream. Reloaded the saved conversation.');
+          loadSession(targetSession).catch(() => {});
+          refreshActiveJobs().catch(() => {});
+        };
+        if (attempt > 6) {
+          give_up();
+          return;
+        }
+        reconnectRef.current.timer = setTimeout(async () => {
+          if (sessionRef.current !== targetSession) return;
+          const jobs = await api<ActiveChatJob[]>('/api/chat/jobs/active').catch(() => null);
+          if (sessionRef.current !== targetSession) return;
+          if (jobs && !jobs.some((j) => j.job_id === jobId)) {
+            // Job finished while we were disconnected.
+            reconnectRef.current.attempts = 0;
+            setActiveJobId(null);
+            setLivePhase('');
+            setLivePreview('');
+            loadSession(targetSession).catch(() => {});
+            api<ChatSessionInfo[]>('/api/chat/sessions').then(setSessions).catch(() => {});
+            refreshActiveJobs().catch(() => {});
+            return;
+          }
+          attachStream(jobId, targetSession, true);
+        }, Math.min(1000 * 2 ** (attempt - 1), 10000));
       };
     },
     [loadSession, refreshActiveJobs]
@@ -507,13 +552,20 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
   useEffect(() => {
     eventSourceRef.current?.close();
     eventSourceRef.current = null;
+    if (reconnectRef.current.timer) clearTimeout(reconnectRef.current.timer);
+    reconnectRef.current.attempts = 0;
+    stickToBottomRef.current = true;
+    setError('');
     setActiveJobId(null);
+    setLiveStalled(false);
+    setLiveIdleS(0);
     setLiveEvents([]);
     setLivePreview('');
     setLivePhase('');
 
     loadSession(sessionId).catch((e) => setError(String(e)));
     refreshActiveJobs().then((jobs) => {
+      if (sessionRef.current !== sessionId) return;
       const match = jobs.find((j) => j.session_id === sessionId);
       if (match) {
         attachStream(match.job_id, sessionId);
@@ -522,6 +574,7 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
 
     return () => {
       eventSourceRef.current?.close();
+      if (reconnectRef.current.timer) clearTimeout(reconnectRef.current.timer);
     };
   }, [sessionId, loadSession, refreshActiveJobs, attachStream]);
 
@@ -535,7 +588,9 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
   }, [busy]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    if (stickToBottomRef.current) {
+      bottomRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
+    }
   }, [messages.length, liveEvents.length, livePreview]);
 
   // Deterministic context usage calculation
@@ -597,6 +652,7 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
   async function send(e?: React.FormEvent) {
     e?.preventDefault();
     if (!input.trim() || busy) return;
+    stickToBottomRef.current = true;
     const rawText = input;
 
     // Optional @agent mention routing at start of message
@@ -923,7 +979,14 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
         )}
 
         {/* Scrollable Conversation Stream */}
-        <div className="flex-1 overflow-y-auto px-3 sm:px-6 py-5">
+        <div
+          ref={scrollRef}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          }}
+          className="flex-1 overflow-y-auto px-3 sm:px-6 py-5"
+        >
           <div className="mx-auto max-w-3xl space-y-6">
             {messages.length === 0 && !busy ? (
               <div className="flex flex-col items-center justify-center py-14 text-center space-y-4">

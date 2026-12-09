@@ -18,6 +18,15 @@ class ExperimentCreateReq(BaseModel):
     priority: int = 5
     use_egpu: bool = True
     compute_budget_s: int = 300
+    max_runtime_s: int | None = None  # None = use compute_budget_s; 0 = no runtime cap
+    stall_timeout_s: int | None = None  # None = global JIVVY_STALL_S; 0 = never kill for silence
+    limits_reason: str = ""
+
+
+class ExperimentLimitsReq(BaseModel):
+    max_runtime_s: int | None = None
+    stall_timeout_s: int | None = None
+    reason: str = ""
 
 
 class ExperimentApproveReq(BaseModel):

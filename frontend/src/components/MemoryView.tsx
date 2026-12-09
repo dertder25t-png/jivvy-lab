@@ -1,5 +1,5 @@
-import { BookOpen, Plus, Search, Trash2 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { BookOpen, Loader2, Plus, Scissors, Search, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api';
 import type { MemoryItem } from '../types';
 
@@ -13,35 +13,83 @@ export function MemoryView() {
   const [title, setTitle] = useState('');
   const [summary, setSummary] = useState('');
   const [evidence, setEvidence] = useState('');
+  const [showArchived, setShowArchived] = useState(true);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [pruning, setPruning] = useState(false);
 
-  async function load() {
+  const load = useCallback(async () => {
     const params = new URLSearchParams();
     if (filterCat) params.set('category', filterCat);
-    if (query) params.set('q', query);
-    const data = await api<MemoryItem[]>(`/api/memory?${params.toString()}`);
-    setItems(data);
-  }
+    if (query.trim()) params.set('q', query.trim());
+    params.set('limit', '200');
+    setLoading(true);
+    try {
+      const data = await api<MemoryItem[]>(`/api/memory?${params.toString()}`);
+      setItems(Array.isArray(data) ? data : []);
+      setError('');
+    } catch (err) {
+      setError(`Could not load memory: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setLoading(false);
+    }
+  }, [filterCat, query]);
 
+  // Debounced reload on filter/search change.
   useEffect(() => {
-    load();
-  }, [filterCat]);
+    const t = setTimeout(() => {
+      load();
+    }, 250);
+    return () => clearTimeout(t);
+  }, [load]);
+
+  async function pruneOld() {
+    if (!window.confirm('Archive old, low-value memory entries? This calls the backend prune job.')) return;
+    setPruning(true);
+    setNotice('');
+    try {
+      const res = await api<Record<string, unknown>>('/api/memory/prune', { method: 'POST', body: '{}' });
+      const n = res?.archived ?? res?.pruned ?? res?.count;
+      setNotice(n !== undefined ? `Pruned: ${String(n)} entries.` : 'Prune complete.');
+      await load();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setNotice(/404|not found/i.test(msg) ? 'Prune is not available on this backend yet.' : `Prune failed: ${msg}`);
+    } finally {
+      setPruning(false);
+    }
+  }
 
   async function addMemory(e: React.FormEvent) {
     e.preventDefault();
-    await api('/api/memory', {
-      method: 'POST',
-      body: JSON.stringify({ category, title, summary, evidence }),
-    });
-    setTitle('');
-    setSummary('');
-    setEvidence('');
-    await load();
+    try {
+      await api('/api/memory', {
+        method: 'POST',
+        body: JSON.stringify({ category, title, summary, evidence }),
+      });
+      setTitle('');
+      setSummary('');
+      setEvidence('');
+      setError('');
+      await load();
+    } catch (err) {
+      setError(`Could not save entry: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   async function remove(id: number) {
-    await api(`/api/memory/${id}`, { method: 'DELETE' });
-    await load();
+    if (!window.confirm('Delete this memory entry?')) return;
+    try {
+      await api(`/api/memory/${id}`, { method: 'DELETE' });
+      await load();
+    } catch (err) {
+      setError(`Could not delete entry: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
+
+  const isArchived = (i: MemoryItem) => /archiv/i.test(i.status || '');
+  const visible = items.filter((i) => showArchived || !isArchived(i));
 
   return (
     <div className="space-y-4">
@@ -98,12 +146,14 @@ export function MemoryView() {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && load()}
+            aria-label="Search research memory"
             placeholder="Search research memory..."
             className="w-full rounded border border-zinc-800 bg-zinc-900 pl-8 pr-3 py-1.5 text-xs text-zinc-100"
           />
         </div>
         <select
           value={filterCat}
+          aria-label="Filter by category"
           onChange={(e) => setFilterCat(e.target.value)}
           className="rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200"
         >
@@ -112,19 +162,62 @@ export function MemoryView() {
             <option key={c} value={c}>{c.replace('_', ' ')}</option>
           ))}
         </select>
+        <label className="flex items-center gap-1.5 text-xs text-zinc-300">
+          <input
+            type="checkbox"
+            checked={showArchived}
+            onChange={(e) => setShowArchived(e.target.checked)}
+          />
+          Show archived
+        </label>
+        <button
+          type="button"
+          onClick={pruneOld}
+          disabled={pruning}
+          className="flex items-center gap-1 rounded border border-zinc-700 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+        >
+          {pruning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Scissors className="h-3.5 w-3.5" />} Prune old
+        </button>
       </div>
 
+      {error && (
+        <div role="alert" className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+          {error}
+        </div>
+      )}
+      {notice && (
+        <div role="status" className="rounded border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-300">
+          {notice}
+        </div>
+      )}
+      {loading && items.length === 0 && (
+        <div className="flex items-center gap-2 text-xs text-zinc-400">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading memory...
+        </div>
+      )}
+      {!loading && !error && visible.length === 0 && (
+        <div className="rounded border border-dashed border-zinc-800 p-6 text-center text-xs text-zinc-400">
+          No memory entries match.
+        </div>
+      )}
+
       <div className="space-y-2">
-        {items.map((item) => (
-          <div key={item.id} className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3.5">
+        {visible.map((item) => (
+          <div
+            key={item.id}
+            className={`rounded-lg border border-zinc-800 bg-zinc-900/60 p-3.5 ${isArchived(item) ? 'opacity-50' : ''}`}
+          >
             <div className="flex items-start justify-between gap-2">
               <div>
                 <span className="rounded bg-zinc-800 px-2 py-0.5 text-[10px] uppercase tracking-wider text-zinc-300">
                   {item.category.replace('_', ' ')}
                 </span>
+                {isArchived(item) && (
+                  <span className="ml-1.5 rounded bg-zinc-700 px-1.5 py-0.5 text-[10px] uppercase text-zinc-300">archived</span>
+                )}
                 <h4 className="mt-1.5 text-sm font-medium text-zinc-100">{item.title}</h4>
               </div>
-              <button onClick={() => remove(item.id)} className="text-zinc-500 hover:text-rose-400">
+              <button type="button" aria-label={`Delete ${item.title}`} onClick={() => remove(item.id)} className="text-zinc-500 hover:text-rose-400">
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
             </div>

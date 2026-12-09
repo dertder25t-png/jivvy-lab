@@ -1,13 +1,27 @@
 [Unit]
 Description=Jivvy AI Research Lab
 After=network.target
+# Allow up to 10 crash-restarts in 10 minutes, then stop retrying (avoids a tight crash loop).
+StartLimitIntervalSec=600
+StartLimitBurst=10
 
 [Service]
 Type=simple
 WorkingDirectory=/home/caleb/Documents/jivvy
 ExecStart="/home/caleb/Documents/jivvy/.venv/bin/uvicorn" backend.app.main:app --host 127.0.0.1 --port 8420
-Restart=on-failure
-RestartSec=3
+Restart=always
+RestartSec=5
+# Experiments are launched with start_new_session=True (own process group). KillMode=process
+# only signals uvicorn on stop/restart, so a running experiment survives a Lab restart and is
+# re-adopted at startup (controller.recover_running_experiments). Trade-off: `systemctl stop`
+# will NOT kill experiments; cancel them in the Lab first (or `pkill -f experiments/`).
+KillMode=process
+SendSIGKILL=yes
+TimeoutStopSec=30
+# Keep the Lab itself from being the first thing the OOM killer takes.
+OOMScoreAdjust=-200
+# Tunables (all optional), e.g.:
+# Environment=JIVVY_STALL_S=1800 JIVVY_DISK_WARN_GB=10 JIVVY_DISK_CRIT_GB=3
 
 [Install]
 WantedBy=default.target

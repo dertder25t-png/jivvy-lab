@@ -7,12 +7,24 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
 
-from ..db import db_session, sync_shared_state, utc_now
+from ..db import (
+    MEMORY_LIST_DEFAULT,
+    MEMORY_LIST_MAX,
+    MEMORY_SUMMARY_MAX,
+    MEMORY_TITLE_MAX,
+    clip_text,
+    db_session,
+    decorate_experiment,
+    prune_memory,
+    sync_shared_state,
+    utc_now,
+)
 from ..schemas import (
     BrainProbeReq,
     BrainSmokeTestReq,
     ExperimentApproveReq,
     ExperimentCreateReq,
+    ExperimentLimitsReq,
     ExperimentNotesReq,
     MemoryCreateReq,
     MemoryUpdateReq,
@@ -44,17 +56,76 @@ router = APIRouter()
 def list_experiments() -> list[dict[str, Any]]:
     with db_session() as conn:
         rows = conn.execute("SELECT * FROM experiments ORDER BY id DESC").fetchall()
-    return [dict(r) for r in rows]
+    return [decorate_experiment(r) for r in rows]
+
+
+MAX_LIMIT_S = 7 * 24 * 3600
+FINAL_STATUSES = ("completed", "failed", "cancelled", "rejected")
+
+
+def _check_limit(name: str, v: int | None) -> None:
+    if v is not None and not (0 <= v <= MAX_LIMIT_S):
+        raise HTTPException(status_code=422, detail=f"{name} must be 0..{MAX_LIMIT_S} seconds (0 = no limit, max 7 days)")
+
+
+@router.get("/api/experiments/{exp_id}")
+def get_experiment(exp_id: int) -> dict[str, Any]:
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM experiments WHERE id = ?", (exp_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="experiment not found")
+    return decorate_experiment(row)
+
+
+@router.patch("/api/experiments/{exp_id}/limits")
+def patch_experiment_limits(exp_id: int, req: ExperimentLimitsReq) -> dict[str, Any]:
+    from ..services.watchdog import record_watchdog_event
+
+    reason = (req.reason or "").strip()
+    if not reason:
+        raise HTTPException(status_code=422, detail="reason is required")
+    if req.max_runtime_s is None and req.stall_timeout_s is None:
+        raise HTTPException(status_code=422, detail="give max_runtime_s and/or stall_timeout_s")
+    _check_limit("max_runtime_s", req.max_runtime_s)
+    _check_limit("stall_timeout_s", req.stall_timeout_s)
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM experiments WHERE id = ?", (exp_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="experiment not found")
+        if row["status"] in FINAL_STATUSES:
+            raise HTTPException(status_code=409, detail=f"experiment is {row['status']}; limits can no longer change")
+        old = decorate_experiment(row)
+        sets, vals, changes = [], [], []
+        if req.max_runtime_s is not None:
+            sets.append("max_runtime_s = ?")
+            vals.append(req.max_runtime_s)
+            changes.append(f"max_runtime {old['effective_max_runtime_s']}s -> {req.max_runtime_s}s")
+        if req.stall_timeout_s is not None:
+            sets.append("stall_timeout_s = ?")
+            vals.append(req.stall_timeout_s)
+            changes.append(f"stall_timeout {old['effective_stall_timeout_s']}s -> {req.stall_timeout_s}s")
+        line = f"[{utc_now()}] {'; '.join(changes)}: {reason}"
+        sets.append("limits_note = ?")
+        vals.append(((row["limits_note"] or "") + "\n" + line).strip())
+        conn.execute(f"UPDATE experiments SET {', '.join(sets)} WHERE id = ?", (*vals, exp_id))
+        new = conn.execute("SELECT * FROM experiments WHERE id = ?", (exp_id,)).fetchone()
+    record_watchdog_event("info", "limits_changed", f"Exp #{exp_id} limits changed: {'; '.join(changes)} ({reason[:160]})", "updated")
+    return decorate_experiment(new)
 
 
 @router.post("/api/experiments")
 def create_experiment(req: ExperimentCreateReq) -> dict[str, Any]:
+    _check_limit("max_runtime_s", req.max_runtime_s)
+    _check_limit("stall_timeout_s", req.stall_timeout_s)
+    note = ""
+    if req.limits_reason.strip() and (req.max_runtime_s is not None or req.stall_timeout_s is not None):
+        note = f"[{utc_now()}] initial limits: {req.limits_reason.strip()}"
     with db_session() as conn:
         cur = conn.execute(
             """
             INSERT INTO experiments
-            (title, hypothesis, script_path, args_json, spec_json, priority, use_egpu, compute_budget_s, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (title, hypothesis, script_path, args_json, spec_json, priority, use_egpu, compute_budget_s, max_runtime_s, stall_timeout_s, limits_note, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 req.title,
@@ -65,13 +136,16 @@ def create_experiment(req: ExperimentCreateReq) -> dict[str, Any]:
                 req.priority,
                 1 if req.use_egpu else 0,
                 req.compute_budget_s,
+                req.max_runtime_s,
+                req.stall_timeout_s,
+                note,
                 utc_now(),
             ),
         )
         exp_id = cur.lastrowid
         row = conn.execute("SELECT * FROM experiments WHERE id = ?", (exp_id,)).fetchone()
     sync_shared_state()
-    return dict(row)
+    return decorate_experiment(row)
 
 
 @router.post("/api/experiments/{exp_id}/approve")
@@ -133,18 +207,34 @@ def get_experiment_logs(exp_id: int) -> dict[str, Any]:
 
 # ---------- Research Memory ----------
 
+class MemoryPatchReq(MemoryUpdateReq):
+    title: str | None = None
+    category: str | None = None
+    tags: list[str] | None = None
+
+
 @router.get("/api/memory")
-def list_memory(category: str | None = None, q: str | None = None) -> list[dict[str, Any]]:
+def list_memory(
+    category: str | None = None,
+    q: str | None = None,
+    status: str | None = None,
+    limit: int = MEMORY_LIST_DEFAULT,
+) -> list[dict[str, Any]]:
+    limit = max(1, min(int(limit), MEMORY_LIST_MAX))
     sql = "SELECT * FROM research_memory WHERE 1=1"
     params: list[Any] = []
     if category:
         sql += " AND category = ?"
         params.append(category)
+    if status:
+        sql += " AND status = ?"
+        params.append(status)
     if q:
-        sql += " AND (title LIKE ? OR summary LIKE ? OR evidence LIKE ?)"
+        sql += " AND (title LIKE ? OR summary LIKE ? OR evidence LIKE ? OR tags_json LIKE ?)"
         like = f"%{q}%"
-        params.extend([like, like, like])
-    sql += " ORDER BY id DESC"
+        params.extend([like, like, like, like])
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(limit)
     with db_session() as conn:
         rows = conn.execute(sql, params).fetchall()
     return [dict(r) for r in rows]
@@ -153,21 +243,49 @@ def list_memory(category: str | None = None, q: str | None = None) -> list[dict[
 @router.post("/api/memory")
 def create_memory(req: MemoryCreateReq) -> dict[str, Any]:
     now = utc_now()
+    title = clip_text(req.title, MEMORY_TITLE_MAX)
+    summary = clip_text(req.summary, MEMORY_SUMMARY_MAX)
     with db_session() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO research_memory (category, title, summary, tags_json, status, evidence, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (req.category, req.title, req.summary, json.dumps(req.tags), req.status, req.evidence, now, now),
-        )
-        row = conn.execute("SELECT * FROM research_memory WHERE id = ?", (cur.lastrowid,)).fetchone()
+        existing = conn.execute(
+            "SELECT id FROM research_memory WHERE category = ? AND lower(title) = lower(?) ORDER BY id DESC LIMIT 1",
+            (req.category, title),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                """
+                UPDATE research_memory
+                SET summary = ?, tags_json = ?, status = ?, evidence = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (summary, json.dumps(req.tags), req.status, req.evidence, now, existing["id"]),
+            )
+            mem_id = existing["id"]
+        else:
+            cur = conn.execute(
+                """
+                INSERT INTO research_memory (category, title, summary, tags_json, status, evidence, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (req.category, title, summary, json.dumps(req.tags), req.status, req.evidence, now, now),
+            )
+            mem_id = cur.lastrowid
+        row = conn.execute("SELECT * FROM research_memory WHERE id = ?", (mem_id,)).fetchone()
     sync_shared_state()
-    return dict(row)
+    out = dict(row)
+    out["deduped"] = bool(existing)
+    return out
+
+
+@router.post("/api/memory/prune")
+def prune_memory_endpoint(max_active: int | None = None) -> dict[str, Any]:
+    with db_session() as conn:
+        result = prune_memory(conn, max_active)
+    sync_shared_state()
+    return result
 
 
 @router.patch("/api/memory/{mem_id}")
-def update_memory(mem_id: int, req: MemoryUpdateReq) -> dict[str, Any]:
+def update_memory(mem_id: int, req: MemoryPatchReq) -> dict[str, Any]:
     with db_session() as conn:
         row = conn.execute("SELECT * FROM research_memory WHERE id = ?", (mem_id,)).fetchone()
         if not row:
@@ -178,10 +296,22 @@ def update_memory(mem_id: int, req: MemoryUpdateReq) -> dict[str, Any]:
             SET status = COALESCE(?, status),
                 summary = COALESCE(?, summary),
                 evidence = COALESCE(?, evidence),
+                title = COALESCE(?, title),
+                category = COALESCE(?, category),
+                tags_json = COALESCE(?, tags_json),
                 updated_at = ?
             WHERE id = ?
             """,
-            (req.status, req.summary, req.evidence, utc_now(), mem_id),
+            (
+                req.status,
+                clip_text(req.summary, MEMORY_SUMMARY_MAX) if req.summary is not None else None,
+                req.evidence,
+                clip_text(req.title, MEMORY_TITLE_MAX) if req.title is not None else None,
+                req.category,
+                json.dumps(req.tags) if req.tags is not None else None,
+                utc_now(),
+                mem_id,
+            ),
         )
         updated = conn.execute("SELECT * FROM research_memory WHERE id = ?", (mem_id,)).fetchone()
     sync_shared_state()

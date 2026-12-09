@@ -500,3 +500,112 @@ def check_and_compact_session(
         "state_header": header,
         "reset_thread": True,
     }
+
+
+# ---------------------------------------------------------------------------
+# Crash / restart recovery guardrails
+# ---------------------------------------------------------------------------
+def pid_is_alive(pid: int | None, script_hint: str = "") -> bool:
+    """True if `pid` is a live (non-zombie) process; if `script_hint` given, its cmdline should mention it."""
+    if not pid:
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+    try:
+        import psutil
+
+        p = psutil.Process(int(pid))
+        if p.status() == psutil.STATUS_ZOMBIE:
+            return False
+        if script_hint:
+            cmd = " ".join(p.cmdline())
+            if cmd and Path(script_hint).name not in cmd:
+                return False  # pid was recycled by an unrelated process
+    except Exception:
+        pass
+    return True
+
+
+def _outcome_from_log(log_path: str) -> tuple[str, dict[str, Any], str]:
+    """Best-effort final state of an experiment whose exit code we never saw."""
+    try:
+        lines = Path(log_path).read_text(errors="replace").splitlines() if log_path else []
+    except Exception:
+        lines = []
+    for line in reversed(lines):
+        if line.startswith("METRICS_JSON:"):
+            try:
+                return "completed", json.loads(line.removeprefix("METRICS_JSON:").strip()), ""
+            except Exception:
+                break
+    return "failed", {}, "\n".join(lines[-8:])
+
+
+def mark_experiment_ended(exp_id: int, reason: str, only_if_pid: int | None = None) -> str:
+    """Mark a 'running'/'paused' experiment finished (completed if its log has METRICS_JSON, else failed)."""
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT status, pid, log_path FROM experiments WHERE id = ?", (exp_id,)
+        ).fetchone()
+        if not row or row["status"] not in ("running", "paused"):
+            return row["status"] if row else "missing"
+        if only_if_pid is not None and row["pid"] != only_if_pid:
+            return row["status"]
+        status, metrics, tail = _outcome_from_log(row["log_path"] or "")
+        note = "" if status == "completed" else f"[lab guardrail] {reason}\n{tail}".strip()
+        conn.execute(
+            "UPDATE experiments SET status = ?, pid = NULL, metrics_json = ?, error_message = ?, finished_at = ? WHERE id = ?",
+            (status, json.dumps(metrics), note, utc_now(), exp_id),
+        )
+    try:
+        sync_shared_state()
+    except Exception:
+        pass
+    return status
+
+
+def _adopt_process(exp_id: int, pid: int) -> None:
+    """Poll a surviving experiment process (not our child any more) until it exits, then finalise it."""
+    while pid_is_alive(pid):
+        time.sleep(5)
+    try:
+        mark_experiment_ended(exp_id, "process ended while the Lab was restarted; exit code unknown", only_if_pid=pid)
+    except Exception:
+        pass
+
+
+def recover_running_experiments() -> dict[str, list[int]]:
+    """Startup: experiments left 'running'/'paused' by a previous Lab process.
+
+    Alive (KillMode=process lets them survive a restart) -> re-adopted with a poller thread.
+    Dead -> finalised as completed (METRICS_JSON present) or failed with an 'interrupted' note.
+    """
+    result: dict[str, list[int]] = {"adopted": [], "ended": []}
+    with db_session() as conn:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, pid, script_path FROM experiments WHERE status IN ('running', 'paused')"
+            ).fetchall()
+        ]
+    for r in rows:
+        exp_id = int(r["id"])
+        with _PROC_LOCK:
+            if exp_id in _ACTIVE_PROCS:
+                continue  # launched by this process, already watched
+        try:
+            if pid_is_alive(r["pid"], r["script_path"] or ""):
+                threading.Thread(target=_adopt_process, args=(exp_id, int(r["pid"])), daemon=True).start()
+                result["adopted"].append(exp_id)
+            else:
+                mark_experiment_ended(exp_id, "interrupted: Lab restarted/crashed while this experiment was running")
+                result["ended"].append(exp_id)
+        except Exception:
+            continue
+    return result

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
@@ -21,20 +22,51 @@ from .routes.chat import (
 )
 from .services.cli_bridge import invoke_cli_agent_stream
 from .services.git_history import get_working_diff
+from .services.controller import recover_running_experiments
+from .services.keep_awake import cleanup_stale_inhibitors
 from .services.watchdog import set_watcher_callback, watchdog_loop
+
+
+_log = logging.getLogger("jivvy.startup")
+
+
+def _step(name: str, fn) -> None:
+    """Run one startup step; a failure is logged and never blocks the app."""
+    try:
+        fn()
+    except Exception:
+        _log.exception("startup step %r failed (continuing)", name)
+
+
+def _recover_chat_jobs() -> None:
+    # Hook: `recover_interrupted_chat_jobs` is added to routes/chat.py by another change.
+    # Works whether or not it exists yet.
+    try:
+        from .routes.chat import recover_interrupted_chat_jobs  # type: ignore[attr-defined]
+    except ImportError:
+        return
+    recover_interrupted_chat_jobs()
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    init_db()
-    set_watcher_callback(_on_watcher_triggered)
+    _step("init_db", init_db)
+    _step("recover_running_experiments", recover_running_experiments)
+    _step("recover_interrupted_chat_jobs", _recover_chat_jobs)
+    _step("cleanup_stale_inhibitors", cleanup_stale_inhibitors)
+    _step("watcher_callback", lambda: set_watcher_callback(_on_watcher_triggered))
     stop_event = asyncio.Event()
-    task = asyncio.create_task(watchdog_loop(stop_event))
+    task = None
+    try:
+        task = asyncio.create_task(watchdog_loop(stop_event))
+    except Exception:
+        _log.exception("could not start watchdog loop")
     try:
         yield
     finally:
         stop_event.set()
-        task.cancel()
+        if task is not None:
+            task.cancel()
 
 
 app = FastAPI(

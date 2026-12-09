@@ -25,11 +25,17 @@ export function DashboardView({ telemetry, wsConnected }: Props) {
   useEffect(() => {
     api<Experiment[]>('/api/experiments')
       .then(setAllExperiments)
-      .catch(() => {});
+      .catch((e) => setHwMsg(`Could not load experiments: ${e instanceof Error ? e.message : String(e)}`));
   }, [telemetry?.recent_completed?.length]);
 
   if (!telemetry) {
-    return <div className="text-sm text-zinc-400">Connecting to hardware telemetry...</div>;
+    return (
+      <div role="status" className="text-sm text-zinc-400">
+        Connecting to hardware telemetry...
+        {!wsConnected && <span className="block text-xs text-amber-300 mt-1">No data yet. If this persists, the backend (port 8420) may be down.</span>}
+        {hwMsg && <span className="block text-xs text-rose-300 mt-1">{hwMsg}</span>}
+      </div>
+    );
   }
 
   const latest = telemetry.recent_completed[0];

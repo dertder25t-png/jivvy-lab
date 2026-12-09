@@ -74,7 +74,42 @@ export function EventRow({ evt }: { evt: LiveEvent }) {
   if (evt.type === 'log' && evt.text) {
     return <div className="text-[10px] text-zinc-500 font-mono truncate">{evt.text}</div>;
   }
-  return null;
+  if (evt.type === 'text_delta') return null;
+  // Status / system style events (auto-resumed, retrying, context rotated, and any unknown type).
+  const label = (evt.text || evt.detail || evt.status || '').trim();
+  const kind = String(evt.type || '').toLowerCase();
+  const isResume = /resum/.test(kind);
+  const isRetry = /retry|retrying/.test(kind);
+  const isRotate = /rotat|compact/.test(kind);
+  if (!label && !isResume && !isRetry && !isRotate) {
+    return (
+      <div className="text-[10px] text-zinc-500 font-mono truncate">
+        {evt.type}
+      </div>
+    );
+  }
+  const tone = isRetry
+    ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+    : isRotate
+      ? 'border-sky-500/30 bg-sky-500/10 text-sky-200'
+      : isResume
+        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+        : 'border-zinc-700 bg-zinc-800/50 text-zinc-300';
+  const defaultLabel = isResume
+    ? 'Auto-resumed'
+    : isRetry
+      ? 'Retrying'
+      : isRotate
+        ? 'Context rotated'
+        : evt.type;
+  return (
+    <div className={`flex items-start gap-1.5 rounded border px-2 py-1 text-[11px] ${tone}`}>
+      <Activity className="h-3 w-3 mt-0.5 shrink-0" />
+      <span className="break-words min-w-0">
+        {label ? `${isResume || isRetry || isRotate ? defaultLabel + ': ' : ''}${label}` : defaultLabel}
+      </span>
+    </div>
+  );
 }
 
 export function ToolTraceCollapsible({
