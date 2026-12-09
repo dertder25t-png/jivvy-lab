@@ -15,6 +15,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
+import subprocess
 import sys
 import time
 import urllib.error
@@ -429,6 +431,128 @@ def cmd_git(a):
     emit(a, d, t)
 
 
+# ---------- approvals / sudo / colab ----------
+
+def _log_approval(kind, summary, outcome):
+    try:
+        api("POST", "/api/approvals/log", {"kind": kind, "summary": summary[:300], "outcome": outcome})
+    except Exception:
+        pass  # best effort
+
+
+def ask_approval(text, timeout=600, kind="approve"):
+    """Desktop yes/no dialog. Returns 0 approved, 1 denied, 3 timeout/no display."""
+    summary = clip(text, 200)
+    _log_approval(kind, summary, "requested")
+    kd = shutil.which("kdialog")
+    if not kd:
+        print("approval unavailable: kdialog not found (treated as not approved)")
+        _log_approval(kind, summary, "timeout")
+        return 3
+    if shutil.which("notify-send"):
+        try:
+            subprocess.run(["notify-send", "-u", "critical", "Jivvy Lab - approval needed", text[:500]],
+                           timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+    try:
+        proc = subprocess.Popen([kd, "--title", "Jivvy Lab \u2014 approval needed", "--yesno", text,
+                                 "--yes-label", "Approve", "--no-label", "Deny"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        print("approval unavailable: could not start dialog (treated as not approved)")
+        _log_approval(kind, summary, "timeout")
+        return 3
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        print(f"approval timed out after {timeout}s (not approved)")
+        _log_approval(kind, summary, "timeout")
+        return 3
+    if rc == 0:
+        print("approved")
+        _log_approval(kind, summary, "approved")
+        return 0
+    if rc == 1:
+        print("denied")
+        _log_approval(kind, summary, "denied")
+        return 1
+    print(f"approval unavailable: dialog failed (exit {rc}; treated as not approved)")
+    _log_approval(kind, summary, "timeout")
+    return 3
+
+
+def cmd_approve(a):
+    return ask_approval(a.text, a.timeout)
+
+
+def cmd_sudo(a):
+    cmd = list(a.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        raise LabError("no command given: labctl sudo --reason WHY -- CMD ARGS")
+    reason = " ".join(a.reason.split())[:120]
+    if not reason:
+        raise LabError("--reason is required")
+    env = dict(os.environ)
+    env.setdefault("SUDO_ASKPASS", "/usr/bin/ksshaskpass")
+    summary = clip(f"sudo {' '.join(cmd)} -- {reason}", 250)
+    _log_approval("sudo", summary, "requested")
+    prompt = f"Jivvy Lab needs admin rights: {reason}  \u2014  password for %u:"
+    p = subprocess.Popen(["sudo", "-k", "-A", "-p", prompt] + cmd, env=env, stdout=None,
+                         stderr=subprocess.PIPE, text=True, errors="replace")
+    err = []
+    for line in p.stderr:
+        err.append(line)
+        sys.stderr.write(line)
+        sys.stderr.flush()
+    rc = p.wait()
+    low = "".join(err).lower()
+    if rc == 1 and ("incorrect password" in low or "no password was provided" in low):
+        _log_approval("sudo", summary, "denied")
+    elif rc == 0:
+        _log_approval("sudo", summary, "approved")
+    else:
+        _log_approval("sudo", summary, f"approved_exit{rc}")
+    return rc
+
+
+def _colab_bin():
+    home = os.path.expanduser("~/.local/bin/colab")
+    if os.path.exists(home):
+        return home
+    return shutil.which("colab")
+
+
+def cmd_colab(a):
+    args = list(a.args)
+    if args and args[0] == "--":
+        args = args[1:]
+    binp = _colab_bin()
+    if not binp:
+        raise LabError("colab CLI not found (~/.local/bin/colab)")
+    sub = next((x for x in args if not x.startswith("-")), "")
+    paid = any(x in ("--gpu", "--tpu", "--high-mem") or x.startswith(("--gpu=", "--tpu=")) for x in args)
+    if sub in ("new", "run") and paid:
+        try:
+            u = subprocess.run([binp, "usage"], capture_output=True, text=True, timeout=30, errors="replace")
+            bal = (u.stdout or u.stderr or "").strip()[:400] or "unknown"
+        except Exception as e:
+            bal = f"unavailable ({type(e).__name__})"
+        text = ("Start a paid Colab runtime?\n\n" + "colab " + " ".join(args) + "\n\nBalance: " + bal +
+                "\nRemember to stop it: labctl colab stop -s NAME")
+        if ask_approval(text, 600, kind="colab") != 0:
+            print("colab not started (not approved)")
+            return 1
+    try:
+        return subprocess.call([binp] + args)
+    except KeyboardInterrupt:
+        return 130
+
+
 # ---------- parser ----------
 
 def build_parser():
@@ -543,6 +667,15 @@ def build_parser():
     g = add("git", "git history", "labctl git log -n 10"); gs = g.add_subparsers(dest="sub", required=True)
     x = add("log", "recent commits", "labctl git log -n 10", gs); x.add_argument("-n", type=int, default=10)
     g.set_defaults(fn=cmd_git)
+    x = add("approve", "ask the user to approve an action via desktop dialog (exit 0 yes, 1 deny, 3 no answer)",
+            'labctl approve "Delete ~/old-data (12 GB) to free disk" --timeout 600')
+    x.add_argument("text"); x.add_argument("--timeout", type=int, default=600); x.set_defaults(fn=cmd_approve)
+    x = add("sudo", "run a command as root; the user types the password in a desktop prompt",
+            'labctl sudo --reason "install nvidia driver" -- apt install -y foo')
+    x.add_argument("--reason", required=True); x.add_argument("command", nargs=argparse.REMAINDER)
+    x.set_defaults(fn=cmd_sudo)
+    x = add("colab", "run the google-colab-cli (paid GPU/TPU starts need user approval)", "labctl colab run --gpu T4 train.py")
+    x.add_argument("args", nargs=argparse.REMAINDER); x.set_defaults(fn=cmd_colab)
     return p
 
 

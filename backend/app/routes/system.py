@@ -222,6 +222,13 @@ def list_watchdog_events() -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+@router.post("/api/approvals/log")
+def log_approval(body: dict[str, Any]) -> dict[str, Any]:
+    from ..services.approvals import log_approval_event
+
+    return log_approval_event(body)
+
+
 @router.post("/api/watchdog/check")
 def trigger_watchdog_check() -> dict[str, Any]:
     return run_watchdog_check()
@@ -492,6 +499,54 @@ def watchdog_status() -> dict[str, Any]:
         a = bool(keep_awake_active())
         return "ok", ("keeping the laptop awake" if a else "not active (lab idle)"), {"active": "yes" if a else "no"}, None
 
+    def g_colab():
+        import json as _json
+        import os as _os
+        import shutil as _sh
+        from datetime import datetime as _dt
+        from pathlib import Path as _P
+
+        try:
+            warn_h = float(_os.environ.get("JIVVY_COLAB_WARN_H", "2"))
+        except ValueError:
+            warn_h = 2.0
+        th = {"warn_after_hours": warn_h}
+        if not (_sh.which("colab") or (_P.home() / ".local/bin/colab").exists()):
+            return "disabled", "colab CLI not installed", th, None
+        f = _P.home() / ".config/colab-cli/sessions.json"
+        if not f.exists():
+            return "ok", "no Colab sessions", th, None
+        data = _json.loads(f.read_text() or "{}")
+        if isinstance(data, dict) and isinstance(data.get("sessions"), (list, dict)):
+            data = data["sessions"]
+        items = list(data.values()) if isinstance(data, dict) else list(data) if isinstance(data, list) else []
+        items = [i for i in items if isinstance(i, dict)]
+        if not items:
+            return "ok", "no Colab sessions", th, None
+        now = time.time()
+
+        def age_h(i):
+            for k in ("created_at", "created", "started_at", "start_time", "createdAt", "startedAt", "timestamp"):
+                v = i.get(k)
+                if v is None:
+                    continue
+                try:
+                    t = float(v)
+                    t = t / 1000 if t > 1e11 else t
+                except (TypeError, ValueError):
+                    try:
+                        t = _dt.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+                    except ValueError:
+                        continue
+                return (now - t) / 3600
+            return None
+
+        ages = [a for a in (age_h(i) for i in items) if a is not None]
+        old = [a for a in ages if a > warn_h]
+        if old:
+            return "warn", f"{len(items)} active, oldest {max(old):.1f} h - stop with: labctl colab stop --all", th, None
+        return "ok", f"{len(items)} active", th, None
+
     watchers: list[dict[str, Any]] = []
     try:
         with db_session() as conn:
@@ -512,6 +567,7 @@ def watchdog_status() -> dict[str, Any]:
         _guard_entry("db_health", "Database health", "Checks the lab database is in safe mode and not corrupted.", g_db),
         _guard_entry("keep_awake", "Keep awake", "Stops the laptop sleeping while the lab is busy.", g_awake),
         _guard_entry("agent_watchers", "Agent watchers", "Background watchers that wake an agent when something happens.", g_watchers),
+        _guard_entry("colab_sessions", "Colab sessions", "Warns when a paid Colab runtime has been left running too long.", g_colab),
     ]
     try:
         top = mg.top_processes(6)

@@ -73,7 +73,7 @@ def build_compact_context() -> str:
             "- PREFERRED TOOL: `python3 backend/labctl.py <cmd>` wraps all of the above (add --json for raw; "
             "`labctl.py <cmd> -h` for help). Key commands: status | exp list/show/create/approve/start/logs/limits | "
             "wait exp ID --until done --max 240 | watch add/list/rm | alerts --check/--resolve ID | "
-            "mem | mem set | mem swap | mem preflight | memory search/add/update/prune | telemetry | gpu-recover | git log.\n"
+            "mem | mem set | mem swap | mem preflight | memory search/add/update/prune | telemetry | gpu-recover | git log | approve \"what+why\" | sudo --reason \"...\" -- cmd | colab ARGS.\n"
             "- Experiments you create automatically wake this chat when they finish (no watcher needed). "
             "Watchers you add are bound to this chat session automatically.\n"
             "- TIME LIMITS ARE YOUR CALL: set them per experiment when creating it "
@@ -208,6 +208,16 @@ def build_builder_context(plan_text: str) -> str:
         "the shown bounds (`mem set ... --reason`), grow swap (`mem swap N --reason`), or shrink the job. Cap a run with "
         "`exp create/limits --max-memory GB`. Hard bounds are enforced by the Lab; never bypass it with raw systemctl/ulimit.\n"
         "- Prefer the experiment queue over ad-hoc `nohup ... &` so the watchdogs can track the run."
+    )
+    parts.append(
+        "APPROVAL_RULES (the user is at the desktop; dialogs pop up on their screen):\n"
+        "- Anything needing root: `python3 backend/labctl.py sudo --reason \"why\" -- cmd args`. Never plain sudo, "
+        "never ask for or handle passwords in chat.\n"
+        "- Anything that spends money, deletes user data outside the repo, or changes system config: run "
+        "`labctl approve \"what + why\"` first (exit 0 = approved, 1 = denied, 3 = no answer) and respect a deny.\n"
+        "- Colab (free GPU for jobs that fail `labctl mem preflight` locally): always use `labctl colab ...`, never "
+        "the raw `colab`. Read `labctl colab skill` once for usage. Prefer `colab run` (ephemeral) over `new`, and "
+        "always `labctl colab stop -s NAME` (or `--all`) when done. Paid GPU/TPU starts ask the user for approval."
     )
     return "\n\n".join(parts)
 

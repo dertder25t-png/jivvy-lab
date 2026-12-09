@@ -29,6 +29,8 @@ MemoryMax=18G
 MemorySwapMax=256M
 # When a child gets OOM-killed, keep the Lab server running (default would stop the unit).
 OOMPolicy=continue
+# sudo/approval requests from agents pop up on the desktop (KDE password dialog).
+Environment=SUDO_ASKPASS=/usr/bin/ksshaskpass
 # Tunables (all optional), e.g.:
 # Environment=JIVVY_STALL_S=1800 JIVVY_DISK_WARN_GB=10 JIVVY_DISK_CRIT_GB=3
 
