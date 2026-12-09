@@ -132,8 +132,8 @@ class WatcherCreateReq(BaseModel):
     watch_type: str = "periodic"  # log_file | experiment | periodic
     target: str = ""
     trigger_pattern: str = ""
-    agent: str = "agy"
-    session_id: str = "default"
+    agent: str | None = None
+    session_id: str | None = None
     prompt: str
     interval_s: int = 60
     oneshot: bool = False

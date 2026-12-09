@@ -74,6 +74,8 @@ def build_compact_context() -> str:
             "`labctl.py <cmd> -h` for help). Key commands: status | exp list/show/create/approve/start/logs/limits | "
             "wait exp ID --until done --max 240 | watch add/list/rm | alerts --check/--resolve ID | "
             "memory search/add/update/prune | telemetry | gpu-recover | git log.\n"
+            "- Experiments you create automatically wake this chat when they finish (no watcher needed). "
+            "Watchers you add are bound to this chat session automatically.\n"
             "- TIME LIMITS ARE YOUR CALL: set them per experiment when creating it "
             "(`exp create ... --max-runtime 6h --stall-timeout 45m --limits-reason \"...\"`; 0 = no limit). "
             "Size them from the expected work and how many runs share the GPU/CPU right now (parallel runs are slower). "
@@ -890,6 +892,16 @@ def build_handoff_summary(session_id: str, partial_text: str = "", reason: str =
     return "\n\n".join(parts)
 
 
+def _chat_env(session_id: str | None, agent: str) -> dict[str, str] | None:
+    """Subprocess env that binds labctl calls (watchers, experiments) to this chat session."""
+    if not session_id:
+        return None
+    env = dict(os.environ)
+    env["JIVVY_CHAT_SESSION_ID"] = session_id
+    env["JIVVY_CHAT_AGENT"] = agent
+    return env
+
+
 def invoke_cli_agent_stream(
     agent: str,
     role: str,
@@ -905,6 +917,7 @@ def invoke_cli_agent_stream(
     stall_threshold_s: float = 45.0,
     stall_timeout_s: int | None = None,
     effort: str | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """Stream live events from gemini, claude, or agy CLI via Popen with periodic heartbeats."""
     timeout_s = CHAT_TURN_TIMEOUT_S if timeout_s is None else timeout_s
@@ -1005,6 +1018,7 @@ def invoke_cli_agent_stream(
             text=True,
             bufsize=1,
             errors="replace",
+            env=_chat_env(session_id, agent),
             start_new_session=True,  # own process group so cancel/timeout can kill the CLI and its children
         )
         assert proc.stdout is not None

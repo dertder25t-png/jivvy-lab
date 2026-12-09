@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Header, HTTPException
 
-from ..db import db_session, utc_now
+from ..db import db_session, resolve_chat_binding, utc_now
 from ..schemas import AgentConfigUpdateReq, AgentInvokeReq, WatcherCreateReq, WatcherUpdateReq
 from ..services.cli_bridge import discover_cli_tools, get_agent_model_options, invoke_cli_agent
 
@@ -116,10 +116,15 @@ def list_watchers() -> list[dict[str, Any]]:
 
 
 @router.post("/api/watchers")
-def create_watcher(req: WatcherCreateReq) -> dict[str, Any]:
+def create_watcher(
+    req: WatcherCreateReq,
+    x_jivvy_session: str | None = Header(default=None),
+    x_jivvy_agent: str | None = Header(default=None),
+) -> dict[str, Any]:
+    session_id, agent = resolve_chat_binding(req.session_id or x_jivvy_session, req.agent or x_jivvy_agent)
     if req.watch_type not in ("log_file", "experiment", "periodic"):
         raise HTTPException(status_code=400, detail="watch_type must be log_file, experiment, or periodic")
-    if req.agent not in ("agy", "claude", "gemini"):
+    if agent not in ("agy", "claude", "gemini"):
         raise HTTPException(status_code=400, detail="Invalid agent")
     with db_session() as conn:
         cur = conn.execute(
@@ -133,8 +138,8 @@ def create_watcher(req: WatcherCreateReq) -> dict[str, Any]:
                 req.watch_type,
                 req.target.strip(),
                 req.trigger_pattern.strip(),
-                req.agent,
-                req.session_id.strip() or "default",
+                agent,
+                session_id,
                 req.prompt.strip(),
                 max(10, int(req.interval_s)),
                 1 if req.oneshot else 0,

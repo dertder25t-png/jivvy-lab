@@ -38,6 +38,10 @@ def api(method: str, path: str, body=None, params=None):
             url += "?" + urllib.parse.urlencode(q)
     data = None
     headers = {"Accept": "application/json"}
+    if os.environ.get("JIVVY_CHAT_SESSION_ID"):
+        headers["X-Jivvy-Session"] = os.environ["JIVVY_CHAT_SESSION_ID"]
+    if os.environ.get("JIVVY_CHAT_AGENT"):
+        headers["X-Jivvy-Agent"] = os.environ["JIVVY_CHAT_AGENT"]
     if body is not None:
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
@@ -162,7 +166,8 @@ def cmd_exp(a):
         def t(e):
             for k in ("id", "title", "status", "hypothesis", "script_path", "args_json", "priority",
                       "use_egpu", "compute_budget_s", "effective_max_runtime_s", "effective_stall_timeout_s", "elapsed_s", "limits_note", "locked", "git_commit", "created_at",
-                      "started_at", "finished_at", "error_message", "negative_result_notes", "metrics_json"):
+                      "started_at", "finished_at", "error_message", "negative_result_notes", "metrics_json",
+                      "origin_session_id", "origin_agent", "notify_state"):
                 print(f"{k}: {clip(e.get(k), 300)}")
             print("limits: " + limits_line(e) + "  (change: labctl exp limits ID --max-runtime 6h --reason ...)")
         emit(a, d, t)
@@ -213,7 +218,8 @@ def cmd_watch(a):
         def t(d):
             for w in d:
                 print(f"w{w['id']} {'on ' if w['enabled'] else 'off'} {clip(w['name'], 40)} "
-                      f"[{w['watch_type']} target={clip(w['target'], 30)} every {w['interval_s']}s agent={w['agent']}]")
+                      f"[{w['watch_type']} target={clip(w['target'], 30)} on={w.get('trigger_pattern') or '-'} every {w['interval_s']}s "
+                      f"session={w.get('session_id')} agent={w['agent']}]")
             if not d:
                 print("(no watchers)")
         emit(a, d, t)
@@ -221,8 +227,13 @@ def cmd_watch(a):
         body = {"name": a.name, "watch_type": a.type, "target": a.target, "trigger_pattern": a.pattern,
                 "agent": a.agent, "session_id": a.session, "prompt": a.prompt,
                 "interval_s": a.interval, "oneshot": a.oneshot}
+        if a.on:
+            if a.type != "experiment":
+                raise LabError("--on only applies to --type experiment")
+            body["trigger_pattern"] = a.on
         d = api("POST", "/api/watchers", body)
-        emit(a, d, lambda w: print(f"watcher w{w['id']} added ({w['watch_type']}, every {w['interval_s']}s)"))
+        emit(a, d, lambda w: print(f"watcher w{w['id']} added ({w['watch_type']}, every {w['interval_s']}s, "
+                                   f"session={w.get('session_id')}, agent={w.get('agent')})"))
     elif s == "rm":
         d = api("DELETE", f"/api/watchers/{a.id}")
         emit(a, d, lambda _: print(f"watcher w{a.id} removed"))
@@ -398,8 +409,9 @@ def build_parser():
     x.add_argument("--type", default="periodic", choices=["log_file", "experiment", "periodic"])
     x.add_argument("--target", default=""); x.add_argument("--pattern", default="", help="trigger_pattern")
     x.add_argument("--interval", type=int, default=60, help="seconds (min 10)")
-    x.add_argument("--prompt", required=True); x.add_argument("--agent", default="agy", choices=["agy", "claude", "gemini"])
-    x.add_argument("--session", default="default"); x.add_argument("--oneshot", action="store_true")
+    x.add_argument("--prompt", required=True); x.add_argument("--agent", default=None, choices=["agy", "claude", "gemini"], help="default: auto (this chat's agent)")
+    x.add_argument("--session", default=None, help="default: auto (this chat session)"); x.add_argument("--oneshot", action="store_true")
+    x.add_argument("--on", choices=["done", "any"], default=None, help="experiment watchers: done = fire once when finished (default), any = every status change")
     for name in ("rm", "trigger"):
         x = add(name, f"{name} a watcher", f"labctl watch {name} 3", ws); x.add_argument("id", type=int)
     w.set_defaults(fn=cmd_watch)

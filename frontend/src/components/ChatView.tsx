@@ -80,8 +80,14 @@ const ChatMessageItem = memo(function ChatMessageItem({
   const isUser = m.sender === 'user';
 
   if (isUser) {
+    const isWatcher = m.content.startsWith('[Watcher ·');
     return (
       <div className="flex flex-col items-end space-y-1.5">
+        {isWatcher && (
+          <span className="rounded border border-amber-900/50 bg-amber-950/30 px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wider text-amber-400/80">
+            Automatic wake-up
+          </span>
+        )}
         <div className="max-w-[85%] rounded-2xl rounded-br-sm bg-zinc-800/85 px-4 py-2.5 text-[13px] leading-relaxed text-zinc-100 whitespace-pre-wrap break-words">
           {m.content}
         </div>
@@ -577,6 +583,25 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
       if (reconnectRef.current.timer) clearTimeout(reconnectRef.current.timer);
     };
   }, [sessionId, loadSession, refreshActiveJobs, attachStream]);
+
+  // Idle poll: pick up jobs started server-side (watcher / experiment-finished wake-ups) in this session.
+  const activeJobRef = useRef<string | null>(null);
+  activeJobRef.current = activeJobId;
+  useEffect(() => {
+    if (busy) return;
+    const id = setInterval(async () => {
+      if (activeJobRef.current || document.hidden) return;
+      const jobs = await api<ActiveChatJob[]>('/api/chat/jobs/active').catch(() => null);
+      if (!jobs || activeJobRef.current || sessionRef.current !== sessionId) return;
+      const match = jobs.find((j) => j.session_id === sessionId);
+      if (match) {
+        setActiveJobs(jobs);
+        await loadSession(sessionId).catch(() => {});
+        if (!activeJobRef.current && sessionRef.current === sessionId) attachStream(match.job_id, sessionId);
+      }
+    }, 5000);
+    return () => clearInterval(id);
+  }, [busy, sessionId, loadSession, attachStream]);
 
   useEffect(() => {
     if (!busy) return;

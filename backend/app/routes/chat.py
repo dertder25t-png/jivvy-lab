@@ -306,6 +306,7 @@ def _run_turn_with_recovery(
                 agent, role, cur_prompt,
                 include_context=ctx, permission_mode=permission_mode, model_override=model,
                 on_event=on_event, cancel_event=cancel_evt, conversation_id=cur_conv or None,
+                session_id=session_id,
             )
         except Exception as exc:
             res = {"status": "error", "output": str(exc), "error_text": str(exc), "exception": True, "run_id": 0, "conversation_id": cur_conv}
@@ -397,6 +398,10 @@ def _on_watcher_triggered(watcher: dict[str, Any], reason: str) -> bool:
         workflow_preset="chat",
         conversation_id=conv_id,
     )
+    wid = str(watcher.get("id") or "")
+    if wid.startswith("exp-auto-") and wid[9:].isdigit():
+        with db_session() as conn:
+            conn.execute("UPDATE experiments SET notify_state = 'sent' WHERE id = ?", (int(wid[9:]),))
     return True
 
 

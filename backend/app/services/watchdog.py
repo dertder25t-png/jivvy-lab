@@ -225,6 +225,104 @@ def evaluate_watchers(
         return _evaluate_watchers_locked(on_trigger=on_trigger)
 
 
+FINAL_EXPERIMENT_STATUSES = ("completed", "failed", "cancelled", "interrupted")
+
+
+def _experiment_finish_summary(exp_id: int) -> tuple[str, str]:
+    """Return (summary text, status) for a final experiment: status, metrics, error, last ~40 log lines (<= ~3000 chars)."""
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM experiments WHERE id = ?", (exp_id,)).fetchone()
+    if not row:
+        return "", ""
+    status = row["status"]
+    parts = [f"Experiment #{row['id']} ({row['title']}) finished with status: {status}."]
+    metrics = (row["metrics_json"] or "").strip()
+    if metrics and metrics != "{}":
+        parts.append(f"Metrics: {metrics[:800]}")
+    err = (row["error_message"] or "").strip()
+    if err:
+        parts.append(f"Error: {err[:600]}")
+    log_path = (row["log_path"] or "").strip()
+    if log_path:
+        try:
+            lp = Path(log_path)
+            if lp.is_file():
+                with lp.open("rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    fh.seek(max(0, fh.tell() - 8000))
+                    tail = fh.read().decode("utf-8", errors="replace")
+                lines = tail.splitlines()[-40:]
+                parts.append("Last log lines:\n```\n" + "\n".join(lines)[-1400:] + "\n```")
+        except Exception:
+            pass
+    return "\n".join(parts)[:3000], status
+
+
+def _experiment_done_reason(exp_id: int) -> tuple[str, str]:
+    """('' , '') while the experiment is not final; otherwise (reason text, dedupe key)."""
+    text, status = _experiment_finish_summary(exp_id)
+    if status not in FINAL_EXPERIMENT_STATUSES:
+        return "", ""
+    return text, f"done:{exp_id}:{status}"
+
+
+AUTO_NOTIFY_PROMPT = (
+    "Your experiment finished. Review the result, record findings in memory, and continue the research plan."
+)
+
+
+def notify_finished_experiments(
+    on_trigger: Callable[[dict[str, Any], str], Any] | None = None,
+) -> list[int]:
+    """Wake the originating chat session once for each finished experiment it created (unless a watcher already covers it)."""
+    if on_trigger is None:
+        return []
+    marks = ",".join("?" for _ in FINAL_EXPERIMENT_STATUSES)
+    with db_session() as conn:
+        exps = [
+            dict(r)
+            for r in conn.execute(
+                f"SELECT id, origin_session_id, origin_agent FROM experiments "
+                f"WHERE status IN ({marks}) AND COALESCE(origin_session_id,'') != '' AND COALESCE(notify_state,'') = '' ORDER BY id ASC",
+                FINAL_EXPERIMENT_STATUSES,
+            ).fetchall()
+        ]
+    sent: list[int] = []
+    for e in exps:
+        eid, sid = int(e["id"]), e["origin_session_id"]
+        agent = e["origin_agent"] or "claude"
+        with db_session() as conn:
+            covered = conn.execute(
+                "SELECT 1 FROM agent_watchers WHERE watch_type = 'experiment' AND target = ? AND session_id = ? "
+                "AND (enabled = 1 OR COALESCE(last_triggered_at,'') != '') LIMIT 1",
+                (str(eid), sid),
+            ).fetchone()
+        if covered:
+            state = "watcher"
+        else:
+            text, _status = _experiment_finish_summary(eid)
+            watcher = {
+                "id": f"exp-auto-{eid}",
+                "name": f"Experiment #{eid} finished",
+                "session_id": sid,
+                "agent": agent,
+                "prompt": AUTO_NOTIFY_PROMPT,
+                "permission_mode": "auto",
+            }
+            try:
+                ok = on_trigger(watcher, text) is not False
+            except Exception:
+                _log.exception("auto-notify failed for experiment %s", eid)
+                ok = False
+            if not ok:
+                continue  # session busy: retry next tick (callback queues it, deduped by id)
+            state = "sent"
+            sent.append(eid)
+        with db_session() as conn:
+            conn.execute("UPDATE experiments SET notify_state = ? WHERE id = ?", (state, eid))
+    return sent
+
+
 def _evaluate_watchers_locked(
     on_trigger: Callable[[dict[str, Any], str], Any] | None = None,
 ) -> list[dict[str, Any]]:
@@ -266,6 +364,11 @@ def _evaluate_watchers_locked(
                         reason = f"Log `{target}` updated ({prev_size}B -> {size}B):\n```\n{tail[-1500:]}\n```"
                 except Exception as exc:
                     reason = f"Failed reading watched log `{target}`: {exc}"
+        elif wtype == "experiment" and target.isdigit() and pattern.lower() in ("", "done"):
+            done_reason, done_key = _experiment_done_reason(int(target))
+            if done_reason and last_state != done_key:
+                reason = done_reason
+                new_state = done_key
         elif wtype == "experiment":
             with db_session() as conn:
                 if target.isdigit():
@@ -684,6 +787,9 @@ async def watchdog_loop(stop_event: asyncio.Event) -> None:
             lambda: evaluate_watchers(on_trigger=_WATCHER_CALLBACK)
             if RESOURCE_MODES.get(mode, {}).get("allow_cloud_agents", True)
             else None,
+            lambda: notify_finished_experiments(on_trigger=_WATCHER_CALLBACK)
+            if RESOURCE_MODES.get(mode, {}).get("allow_cloud_agents", True)
+            else _log.info("auto-notify skipped: resource mode %s disallows cloud agents", mode),
         ):
             try:
                 await asyncio.to_thread(step)

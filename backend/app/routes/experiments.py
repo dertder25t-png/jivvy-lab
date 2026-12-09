@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import Response
 
 from ..db import (
@@ -16,6 +16,7 @@ from ..db import (
     db_session,
     decorate_experiment,
     prune_memory,
+    resolve_chat_binding,
     sync_shared_state,
     utc_now,
 )
@@ -114,7 +115,12 @@ def patch_experiment_limits(exp_id: int, req: ExperimentLimitsReq) -> dict[str, 
 
 
 @router.post("/api/experiments")
-def create_experiment(req: ExperimentCreateReq) -> dict[str, Any]:
+def create_experiment(
+    req: ExperimentCreateReq,
+    x_jivvy_session: str | None = Header(default=None),
+    x_jivvy_agent: str | None = Header(default=None),
+) -> dict[str, Any]:
+    origin_session, origin_agent = resolve_chat_binding(x_jivvy_session, x_jivvy_agent)
     _check_limit("max_runtime_s", req.max_runtime_s)
     _check_limit("stall_timeout_s", req.stall_timeout_s)
     note = ""
@@ -124,8 +130,8 @@ def create_experiment(req: ExperimentCreateReq) -> dict[str, Any]:
         cur = conn.execute(
             """
             INSERT INTO experiments
-            (title, hypothesis, script_path, args_json, spec_json, priority, use_egpu, compute_budget_s, max_runtime_s, stall_timeout_s, limits_note, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (title, hypothesis, script_path, args_json, spec_json, priority, use_egpu, compute_budget_s, max_runtime_s, stall_timeout_s, limits_note, created_at, origin_session_id, origin_agent)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 req.title,
@@ -140,6 +146,8 @@ def create_experiment(req: ExperimentCreateReq) -> dict[str, Any]:
                 req.stall_timeout_s,
                 note,
                 utc_now(),
+                origin_session,
+                origin_agent,
             ),
         )
         exp_id = cur.lastrowid

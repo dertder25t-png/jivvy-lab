@@ -254,6 +254,9 @@ def init_db(db_path: Path | None = None) -> None:
         _ensure_column(conn, "experiments", "max_runtime_s", "INTEGER")
         _ensure_column(conn, "experiments", "stall_timeout_s", "INTEGER")
         _ensure_column(conn, "experiments", "limits_note", "TEXT DEFAULT ''")
+        _ensure_column(conn, "experiments", "origin_session_id", "TEXT DEFAULT ''")
+        _ensure_column(conn, "experiments", "origin_agent", "TEXT DEFAULT ''")
+        _ensure_column(conn, "experiments", "notify_state", "TEXT DEFAULT ''")
         _ensure_column(conn, "agent_runs", "model", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "agent_runs", "cache_read_tokens", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "agent_runs", "cache_creation_tokens", "INTEGER NOT NULL DEFAULT 0")
@@ -321,3 +324,15 @@ def sync_shared_state(db_path: Path | None = None) -> dict[str, Any]:
     SHARED_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     SHARED_STATE_PATH.write_text(json.dumps(state, indent=2))
     return state
+
+
+def resolve_chat_binding(session_id: str | None = None, agent: str | None = None) -> tuple[str, str]:
+    """Resolve (session_id, agent): explicit value > most recently active chat session ('default' only as last resort); agent falls back to 'claude'."""
+    sid = (session_id or "").strip()
+    if not sid:
+        with db_session() as conn:
+            row = conn.execute(
+                "SELECT session_id FROM chat_messages WHERE session_id != 'default' ORDER BY created_at DESC, id DESC LIMIT 1"
+            ).fetchone()
+        sid = row["session_id"] if row else "default"
+    return sid, (agent or "").strip() or "claude"
