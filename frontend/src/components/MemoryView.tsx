@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api';
 import type { MemoryItem } from '../types';
 
-const CATEGORIES = ['paper', 'discovery', 'idea', 'failed_approach', 'hypothesis', 'next_step'];
+const CATEGORIES = ['paper', 'discovery', 'idea', 'failed_approach', 'hypothesis', 'next_step', 'environment'];
 
 export function MemoryView() {
   const [items, setItems] = useState<MemoryItem[]>([]);

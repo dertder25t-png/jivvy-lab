@@ -38,7 +38,7 @@ class ExperimentNotesReq(BaseModel):
 
 
 class MemoryCreateReq(BaseModel):
-    category: str  # paper|discovery|idea|failed_approach|hypothesis|next_step
+    category: str  # paper|discovery|idea|failed_approach|hypothesis|next_step|environment (free-form)
     title: str
     summary: str
     tags: list[str] = Field(default_factory=list)

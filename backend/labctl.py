@@ -427,7 +427,7 @@ def build_parser():
     x = add("search", "search title/summary/evidence", "labctl memory search vulkan", ms)
     x.add_argument("text"); x.add_argument("--limit", type=int, default=20); x.add_argument("--all", action="store_true")
     x = add("add", "add (or update same category+title)", 'labctl memory add --category discovery --title "T" --summary "S"', ms)
-    x.add_argument("--category", required=True, help="paper|discovery|idea|failed_approach|hypothesis|next_step")
+    x.add_argument("--category", required=True, help="paper|discovery|idea|failed_approach|hypothesis|next_step|environment (any short word works)")
     x.add_argument("--title", required=True); x.add_argument("--summary", required=True)
     x.add_argument("--status", default="active"); x.add_argument("--tags", nargs="*"); x.add_argument("--evidence", default="")
     x = add("update", "update a memory entry", 'labctl memory update 12 --status archived', ms)
