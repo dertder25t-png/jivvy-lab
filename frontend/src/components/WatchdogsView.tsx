@@ -457,7 +457,7 @@ function BudgetsSection({ compact }: { compact: boolean }) {
                     Live from colab CLI: balance {fmt(c.balance)} CU · rate {fmt(c.rate_per_h)}/hr · {c.active ?? 0} active · checked {c.last_snapshot_at ? new Date(c.last_snapshot_at).toLocaleTimeString() : 'n/a'}
                   </p>
                 )}
-                {cli && (t.colab_cu_pending_est ?? 0) > (real as number) && (
+                {cli && t.colab_cu_used > (real as number) && (
                   <p className="text-[10px] text-zinc-600">Limit also counts {fmt(t.colab_cu_pending_est)} CU estimated for running sessions</p>
                 )}
               </>
