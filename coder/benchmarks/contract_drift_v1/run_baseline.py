@@ -6,11 +6,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parents[1]))
 from reward_verifier import score  # noqa: E402
+from parsing import parse_files  # noqa: E402
 from src.llm import chat, require_up  # noqa: E402
 
 SYSTEM = ("You are an expert TypeScript/React engineer. Strict TypeScript only: never use `any`, `as any`, "
-          "`@ts-ignore` or `@ts-expect-error`. Reply with the full content of every file you change.")
-FENCE = re.compile(r"```[a-zA-Z]*\n(.*?)```", re.S)
+          "`@ts-ignore` or `@ts-expect-error`. Reply with the full content of every file you change, each in its own "
+          "fenced block whose FIRST line INSIDE the fence is the file header, exactly like this:\n"
+          "```ts\n// FILE: src/example.ts\nexport const x = 1;\n```")
 
 
 def build_prompt(tdir: Path, task: dict) -> str:
@@ -22,19 +24,10 @@ def build_prompt(tdir: Path, task: dict) -> str:
     return "\n".join(parts)
 
 
-def parse_files(text: str) -> dict[str, str]:
-    out = {}
-    for body in FENCE.findall(text):
-        m = re.match(r"\s*//\s*FILE:\s*(\S+)\s*\n", body)
-        if m:
-            out[m.group(1)] = body[m.end():]
-    return out
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--k", type=int, default=4); ap.add_argument("--model", default="gemma4")
-    ap.add_argument("--temp", type=float, default=0.7); ap.add_argument("--max-tokens", type=int, default=3000)
+    ap.add_argument("--temp", type=float, default=0.7); ap.add_argument("--max-tokens", type=int, default=4096)
     ap.add_argument("--out", default=str(HERE / "results" / "baseline.jsonl"))
     a = ap.parse_args()
     require_up(a.model)
@@ -51,6 +44,7 @@ def main():
             row = {"task": task["id"], "sample": i, "reward": res.reward, "tier": res.tier, "tsc_ok": res.tsc_ok,
                    "escape_hatch": res.escape_hatch, "vitest_ok": res.vitest_ok, "act_warning": res.act_warning,
                    "timeout": res.timeout, "no_files": not files, "completion_tokens": r["completion_tokens"],
+                   "finish_reason": r["finish_reason"], "raw_completion": r["text"],
                    "gen_s": r["seconds"], "total_s": round(time.time() - t0, 2), "files": files, "detail": res.detail[-600:]}
             rows.append(row); out.open("a").write(json.dumps(row) + "\n")
             print(f"{task['id']} #{i} reward={res.reward} tier={res.tier} tok={r['completion_tokens']}", flush=True)
