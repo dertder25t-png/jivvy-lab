@@ -26,7 +26,7 @@ from .controller import (
     start_experiment,
 )
 from .keep_awake import set_keep_awake
-from .hardware import get_telemetry_snapshot, run_egpu_recover
+from .hardware import get_gpu_thermal_headroom, get_telemetry_snapshot, run_egpu_recover
 
 
 def record_watchdog_event(
@@ -69,6 +69,23 @@ def run_watchdog_check() -> dict[str, Any]:
 
     cpu_temp = max((temps.get("coretemp", 0.0), temps.get("k10temp", 0.0), temps.get("acpitz", 0.0)))
     gpu_temp = temps.get("amdgpu", 0.0)
+    # Judge each GPU sensor against its OWN rated limit (VRAM is rated ~108C, junction ~110C,
+    # edge ~100C). Comparing the hottest sensor to one fixed number caused false alarms/pauses.
+    gpu_warn_margin = float(os.environ.get("JIVVY_GPU_WARN_HEADROOM_C", "10"))
+    gpu_crit_margin = float(os.environ.get("JIVVY_GPU_CRIT_HEADROOM_C", "4"))
+    try:
+        gpu_sensors = get_gpu_thermal_headroom()
+    except Exception:
+        gpu_sensors = []
+    if gpu_sensors:
+        worst = min(gpu_sensors, key=lambda g: float(g["headroom"]))
+        gpu_desc = f"GPU {worst['sensor']}={worst['temp']}C of {worst['crit']}C limit"
+        gpu_crit = float(worst["headroom"]) <= gpu_crit_margin
+        gpu_warn = float(worst["headroom"]) <= gpu_warn_margin
+    else:
+        gpu_desc = f"GPU={gpu_temp}C"
+        gpu_crit = gpu_temp >= 96.0
+        gpu_warn = gpu_temp >= 90.0
 
     with db_session() as conn:
         running = [
@@ -79,7 +96,7 @@ def run_watchdog_check() -> dict[str, Any]:
         ]
 
     # 1. Thermal protection
-    if cpu_temp >= 98.0 or gpu_temp >= 96.0:
+    if cpu_temp >= 98.0 or gpu_crit:
         for exp in running:
             try:
                 pause_experiment(exp["id"])
@@ -89,17 +106,17 @@ def run_watchdog_check() -> dict[str, Any]:
         record_watchdog_event(
             "critical",
             "overheat",
-            f"Critical temperature detected (CPU={cpu_temp}C, GPU={gpu_temp}C)",
+            f"Critical temperature detected (CPU={cpu_temp}C, {gpu_desc})",
             "; ".join(actions) or "alerted",
             dedupe_window_s=120,
         )
-    elif cpu_temp >= 92.0 or gpu_temp >= 90.0:
+    elif cpu_temp >= 92.0 or gpu_warn:
         record_watchdog_event(
             "warn",
             "thermal_warn",
-            f"Elevated temperature (CPU={cpu_temp}C, GPU={gpu_temp}C)",
+            f"Elevated temperature (CPU={cpu_temp}C, {gpu_desc})",
             "monitoring",
-            dedupe_window_s=120,
+            dedupe_window_s=1800,
         )
 
     # 2. eGPU disconnect / unbound driver check

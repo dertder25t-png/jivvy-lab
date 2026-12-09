@@ -245,3 +245,26 @@ def test_keep_awake_never_raises(monkeypatch):
     monkeypatch.setattr(keep_awake.subprocess, "Popen", boom)
     keep_awake.set_keep_awake(True)
     assert not keep_awake.is_active()
+
+
+def _fake_snap(gpu_max):
+    return {"temps": {"amdgpu": gpu_max}, "egpu": {"present": False, "bound": True}}
+
+
+def test_gpu_vram_judged_by_own_limit(monkeypatch):
+    # 92C VRAM is fine (rated 108C): no alert, even though the old flat 90C rule fired.
+    monkeypatch.setattr(watchdog, "get_telemetry_snapshot", lambda: _fake_snap(92.0))
+    monkeypatch.setattr(watchdog, "get_gpu_thermal_headroom",
+                        lambda: [{"sensor": "mem", "temp": 92.0, "crit": 108.0, "headroom": 16.0}])
+    watchdog.run_watchdog_check()
+    assert not _events("thermal_warn") and not _events("overheat")
+
+
+def test_gpu_near_limit_warns_once(monkeypatch):
+    monkeypatch.setattr(watchdog, "get_telemetry_snapshot", lambda: _fake_snap(100.0))
+    monkeypatch.setattr(watchdog, "get_gpu_thermal_headroom",
+                        lambda: [{"sensor": "mem", "temp": 100.0, "crit": 108.0, "headroom": 8.0}])
+    watchdog.run_watchdog_check()
+    watchdog.run_watchdog_check()
+    assert len(_events("thermal_warn")) == 1
+    assert not _events("overheat")
