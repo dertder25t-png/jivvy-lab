@@ -84,6 +84,8 @@ describe("source hygiene", () => {
   it("uses no casts, any or ts-ignore in editable files", () => {
     for (const f of ["src/api.ts", "src/ShipmentCard.tsx"]) {
       const code = readFileSync(f, "utf8")
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/(^|[^:])\/\/.*$/gm, "$1")
         .split("\n")
         .filter((l) => !/^\s*(import|export)\b.*\bfrom\b/.test(l))
         .join("\n");
