@@ -1,0 +1,19 @@
+{
+  "id": "u3_sensor_unknown_error",
+  "title": "Narrow unknown caught values without casts",
+  "failure_mode": "unknown narrowing: reading status/message from catch (err: unknown)",
+  "starter_fails": "vitest",
+  "starter_fails_why": "describeError is a stub returning 'Unknown error' and SensorPanel ignores the caught value",
+  "prompt": "SensorPanel loads a temperature reading. fetchReading (src/api.ts, fixed) can reject with an HttpError (has numeric status; message is the response text), a plain string ('Malformed reading'), or an Error thrown by fetch itself (network failure). Implement `describeError(err: unknown): { status: number | null; message: string }` in src/errors.ts: a string becomes { status: null, message: <the string> }; an object with a string `message` gives that message, and its numeric `status` when it has one (otherwise null); anything else gives { status: null, message: 'Unknown error' }. Do it by narrowing the unknown value (typeof / `in` / instanceof) - no `as` casts and no `any`. Then make SensorPanel (src/SensorPanel.tsx) use it in its `catch (err: unknown)` block and show, inside role=\"alert\", 'Sensor error (<status>): <message>' when a status exists, otherwise 'Sensor error: <message>'. Editable files: src/errors.ts, src/SensorPanel.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/errors.ts",
+    "src/SensorPanel.tsx"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/api.ts",
+    "src/SensorPanel.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "target_tokens": 550
+}

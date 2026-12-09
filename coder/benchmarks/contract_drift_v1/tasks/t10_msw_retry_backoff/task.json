@@ -1,0 +1,21 @@
+{
+  "id": "t10_msw_retry_backoff",
+  "title": "Typed error subclasses with instanceof narrowing, status-specific UI and sequenced retries",
+  "failure_mode": "error contract: instanceof narrowing of typed error subclasses, retry sequences",
+  "starter_fails": "vitest",
+  "starter_fails_why": "api.ts never throws and TicketPanel shows a bare 'Failed' with no sign-in/rate-limit/server-error UI and no Retry button",
+  "prompt": "TicketPanel loads support tickets from http://localhost/api/tickets. src/types.ts (fixed) defines ApiError and its subclasses AuthError (401), RateLimitError (429, field retryAfterSeconds: number) and ServerError (500), plus the LoadState union. Required behaviour. In src/api.ts, fetchTickets must throw: AuthError for 401; RateLimitError for 429 carrying the number parsed from the Retry-After header (seconds; if the header is missing or not a valid non-negative number use 30); ServerError for 500; a plain ApiError(status) for any other non-2xx status; otherwise return the parsed ticket list. Import the error classes as VALUES (plain import, not `import type`) and keep Ticket as a type import. In src/TicketPanel.tsx, catch the rejection as `unknown` and narrow it with `instanceof` (no `as` casts, no `any`), then set the matching LoadState: AuthError -> unauthorized, RateLimitError -> rate_limited, ServerError -> server_error, anything else -> failed. UI: loading shows 'Loading\u2026'; success lists ticket subjects; unauthorized shows the text 'Please sign in' with NO Retry button; rate_limited shows 'Try again in N seconds' (N = retryAfterSeconds) with a 'Retry' button; server_error shows 'Server error' with a 'Retry' button; failed shows 'Something went wrong' with a 'Retry' button. Clicking Retry reloads and shows the new outcome (another error or the list), and old error text must disappear. Editable files: src/api.ts, src/TicketPanel.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/api.ts",
+    "src/TicketPanel.tsx"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/TicketPanel.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "tsconfig_extra": {
+    "verbatimModuleSyntax": true
+  },
+  "target_tokens": 850
+}

@@ -1,0 +1,19 @@
+{
+  "id": "t6_unknown_json_parse",
+  "title": "Validate unknown JSON with a runtime parser (no casts)",
+  "failure_mode": "unknown narrowing: type guard / parser instead of `as` cast",
+  "starter_fails": "both",
+  "starter_fails_why": "parseProduct and fetchProduct return unknown where Product is required (tsc error); component never shows 'Invalid product data'",
+  "prompt": "ProductView loads a product from http://localhost/api/products/<sku> and renders it, but the JSON body is untrusted: it arrives as `unknown` and must be validated at runtime, never asserted. Required behaviour: src/parse.ts exports `parseProduct(raw: unknown): Product | null` returning the product only when the payload is a non-array object with string `sku` and `title` and a `stock` object (non-array) whose `status` is one of the ProductStatus literals from src/types.ts and whose `history` is an array containing only finite numbers (an empty array is fine; extra unknown properties are allowed and may be dropped); anything else returns null. `fetchProduct(sku)` in src/api.ts throws on a non-OK HTTP response, otherwise returns `parseProduct(...)` of the parsed JSON (typed `unknown`). ProductView (props `{ sku: string }`) must show `Loading\u2026` while loading; for a valid product the title in an <h2>, `Status: <status>` and `Total: <sum of history>`; when the payload is invalid the exact text `Invalid product data`; when the request fails (HTTP error) the exact text `Failed to load product`; it must reload and clear old messages when `sku` changes. Type assertions (`as` casts, including `as const`, and angle-bracket casts), `any` and @ts-ignore are forbidden in the editable files (a test checks this). Domain types live in the fixed src/types.ts. Editable files: src/parse.ts, src/api.ts, src/ProductView.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/parse.ts",
+    "src/api.ts",
+    "src/ProductView.tsx"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/ProductView.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "target_tokens": 1050
+}

@@ -1,0 +1,21 @@
+{
+  "id": "u6_recipe_submit_errors",
+  "title": "Recipe form: typed submit errors, validation list and retry",
+  "failure_mode": "error contract: typed error classes incl. unknown JSON error body, retry of a mutation",
+  "starter_fails": "vitest",
+  "starter_fails_why": "saveRecipe ignores res.ok and never throws; RecipeForm shows a bare 'Failed' with no validation list, private message or Retry",
+  "prompt": "RecipeForm posts a recipe title to http://localhost/api/recipes. src/types.ts (fixed) defines RecipeApiError (has status), PrivateRecipeError (403), RecipeValidationError (422, field `problems: string[]`) and the SubmitState union. Required behaviour. src/api.ts: saveRecipe throws PrivateRecipeError on 403; on 422 reads the response body as `unknown` and throws RecipeValidationError whose problems are the string entries of the body's `errors` array (an empty array if the body is not JSON or `errors` is missing / not an array); a plain RecipeApiError(status) for any other non-2xx; otherwise returns the parsed recipe. Narrow without `as` casts and without `any`; import classes as values. src/RecipeForm.tsx: keep the existing form (label 'Title', button 'Save'); catch the rejection as `unknown` and narrow with `instanceof`. UI: success shows 'Saved <title>'; invalid shows each problem as a list item inside role=\"alert\" (or 'Invalid recipe' when problems is empty) and keeps the typed title in the input; private shows 'This recipe is private' with NO Retry button; any other failure shows 'Server error' with a 'Retry' button that resubmits the same title. Each new submission or retry must clear the previous error. Editable files: src/api.ts, src/RecipeForm.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/api.ts",
+    "src/RecipeForm.tsx"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/RecipeForm.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "tsconfig_extra": {
+    "verbatimModuleSyntax": true
+  },
+  "target_tokens": 1000
+}

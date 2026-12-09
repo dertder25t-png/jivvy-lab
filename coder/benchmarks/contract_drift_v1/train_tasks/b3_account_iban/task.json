@@ -1,0 +1,18 @@
+{
+  "id": "b3_account_iban",
+  "title": "Narrow account kind to a literal union and validate at the form boundary",
+  "failure_mode": "literal_union_narrowing",
+  "prompt": "src/types.ts now defines a branded Iban, an AccountKind literal union ('checking' | 'savings' | 'business') and a stricter OpenAccountPayload, plus the fixed validators parseIban and parseAccountKind (each returns the narrowed type or null; parseIban also strips spaces and upper-cases, parseAccountKind trims and lower-cases). The project no longer type-checks, and OpenAccountForm must call these validators, which is the only way text typed by the user may become an Iban or AccountKind. Required behaviour on submit: validate the IBAN field with parseIban, otherwise show an alert `Invalid IBAN`; then validate the 'Account kind' text field with parseAccountKind, otherwise show an alert `Invalid account kind`; invalid input makes no network request. Then call openAccount with { iban, kind, nickname } (nickname trimmed), then fetchAccountsByKind with the validated kind, and show a status `Opened <accountId> (<count> <kind> total)` where count is the length of the returned list. Request failures show the thrown error message. Fix the code so it type-checks in strict mode and the tests pass, without using type assertions (`as`), `any` or ts-ignore comments. Editable files: src/api.ts, src/Component.tsx. Return the full contents of every file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`. The tests and mock server are fixed and visible; do not edit them.",
+  "editable": [
+    "src/api.ts",
+    "src/Component.tsx"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/Component.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "starter_fails": "both",
+  "starter_fails_why": "tsc: api.ts assigns string-typed LegacyPayload (iban/kind) to OpenAccountPayload; vitest: invalid IBANs and kinds are sent to the API",
+  "target_tokens": 950
+}

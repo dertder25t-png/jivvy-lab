@@ -4,7 +4,7 @@ from pathlib import Path
 from reward_verifier import score
 H = Path(__file__).resolve().parent
 bad = 0
-for t in sorted((H / "tasks").iterdir()):
+for t in sorted(p for d in sys.argv[1:] or ["tasks"] for p in (H / d).iterdir()):
     task = json.loads((t / "task.json").read_text())
     st = {p: (t / "starter" / p).read_text() for p in task["editable"]}
     ref = {p.relative_to(t / "reference").as_posix(): p.read_text() for p in (t / "reference").rglob("*") if p.is_file()}

@@ -1,0 +1,19 @@
+{
+  "id": "h1_stock_quote_race",
+  "title": "Stock quote lookup: cancel superseded requests, typed errors",
+  "failure_mode": "async_race_abort_typed_error",
+  "prompt": "QuoteBoard shows the latest price for the ticker symbol typed in the Symbol box. Problems: (1) when a slow response for an earlier symbol arrives after the response for the current symbol it overwrites the newer quote, and a response that arrives after the box was cleared still shows up; (2) failures are not classified. Required behaviour: only the latest symbol's outcome is ever shown; every superseded or cleared request must be cancelled with an AbortController (pass its signal to fetchQuote(symbol, signal?) as an optional second argument, forwarded to fetch) and a cancelled request must never become an error state or leave a stale loading state; an empty (after trim) symbol resets the state to idleQuote. fetchQuote must throw the QuoteError class from src/types.ts: HTTP 404 -> code 'not_found'; any other non-ok status -> code 'server'; fetch itself rejecting (not an abort) -> code 'network'; an AbortError must be rethrown unchanged (not wrapped). The hook returns the discriminated QuoteState from src/types.ts: {status:'loading', symbol} while fetching, {status:'success', symbol, quote} on success, {status:'error', symbol, error: QuoteError} on failure. Component.tsx maps error.code to the message text and is fixed. Editable files: src/useQuote.ts, src/api.ts. Tests and mocks are fixed and visible; do not edit them. Return the full contents of every file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/useQuote.ts",
+    "src/api.ts"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/Component.tsx",
+    "src/Component.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "starter_fails": "vitest",
+  "starter_fails_why": "no AbortController (stale response overwrites newer quote) and api throws plain Error so 404/server/network all render the wrong message",
+  "target_tokens": 650
+}

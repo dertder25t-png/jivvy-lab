@@ -1,0 +1,19 @@
+{
+  "id": "h6_notes_autosave",
+  "title": "Notes autosave: debounce timer cleanup and latest-value ref",
+  "failure_mode": "debounce_timer_cleanup_latest_ref",
+  "prompt": "NoteEditor autosaves its textarea through useAutosave(noteId, text, delayMs), which returns {state, flush}; the 'Save now' button calls flush. Problems: every keystroke eventually triggers its own save (timers are never cleared), the untouched initial text is saved on mount, saves still fire after unmount or after switching to another note, and flush saves an outdated value. Required behaviour: after `text` stops changing for delayMs, PUT the latest text once via saveNote(noteId, text); each change restarts the delay; the initial text and any text equal to the last successfully saved (or initial) text is never saved; on unmount or when noteId changes any pending timer is cancelled, the new note's current text becomes the baseline (not saved) and state resets to idleSave; flush() cancels the pending timer and saves the latest text immediately (it must use the latest text and noteId, not values captured when it was created) and does nothing if there is nothing new to save; a response that settles after unmount or after the note id changed must be ignored. State transitions: {status:'saving', noteId}, then {status:'saved', noteId, text} or {status:'error', noteId, error: SaveError}. saveNote must throw the SaveError class from src/types.ts with the HTTP status for any non-ok response. NoteEditor.tsx must show role=status 'Saving', the text 'Saved', and for errors a role=alert reading 'Conflict: reload the note' when status is 409 and 'Save failed (<status>)' otherwise. SaveState and SaveError are fixed. Editable files: src/useAutosave.ts, src/api.ts, src/NoteEditor.tsx. Tests and mocks are fixed and visible; do not edit them. Return the full contents of every file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/useAutosave.ts",
+    "src/api.ts",
+    "src/NoteEditor.tsx"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/NoteEditor.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "starter_fails": "vitest",
+  "starter_fails_why": "debounce timer never cleared (save per keystroke, on mount, after unmount), flush not tied to latest value, plain Error loses status",
+  "target_tokens": 1200
+}

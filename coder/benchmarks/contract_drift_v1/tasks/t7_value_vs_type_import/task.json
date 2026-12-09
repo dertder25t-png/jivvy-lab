@@ -1,0 +1,22 @@
+{
+  "id": "t7_value_vs_type_import",
+  "title": "Value vs type imports under verbatimModuleSyntax",
+  "failure_mode": "import type used for runtime values (class/const-object) and plain import for pure types",
+  "starter_fails": "tsc",
+  "starter_fails_why": "api.ts/format.ts/Component.tsx use `import type` for Money/Currency used as values (TS1361) and plain import of the interface CurrencyInfo (TS1484)",
+  "prompt": "Wallet loads the user's balance and shows it formatted, supports a deposit and a currency conversion. The project compiles with TypeScript `verbatimModuleSyntax`, so imports of runtime values (the `Money` class, the `Currency` const object, `CURRENCY_INFO`) must be plain imports while imports that are only types (e.g. `CurrencyInfo`, `RateResponse`) must use `import type`; `Currency` is both a const object and a union type of the same name. Currently the project does not compile and would also break at runtime. Required behaviour, using the fixed src/types.ts (Money class with `fromMajor`, `toMajor`, `add`, `convert`; `Currency`; `CURRENCY_INFO`): `fetchBalance()` in src/api.ts GETs http://localhost/api/wallet/balance ({minor, currency}), validates it and returns a real `Money` instance, throwing Error('Unknown currency') for an unsupported currency code; `fetchRate(from, to)` GETs http://localhost/api/rates?from=<from>&to=<to> and returns {from, to, rate}; `convertBalance(money, to)` returns `money.convert(rate, to)` as a Money. src/format.ts: `formatMoney(m: Money)` renders symbol plus en-US grouped amount with the currency's decimals (e.g. $1,234.50, ¥1,235); `describeAmount(value: Money | number, fallback = Currency.USD)` uses `instanceof Money` to format a Money directly, or builds a Money from a plain major-unit number in the fallback currency. src/Component.tsx exports `Wallet`: shows `Loading…`, then `Balance: <formatted>`; the error message in an alert if loading fails; a `Deposit 10` button adding 10 major units (via Money) to the balance; one button per currency named `Convert to <CODE>` that fetches the conversion and shows `Converted: <formatted>`. Editable files: src/api.ts, src/format.ts, src/Component.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/api.ts",
+    "src/format.ts",
+    "src/Component.tsx"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/Component.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "target_tokens": 1150,
+  "tsconfig_extra": {
+    "verbatimModuleSyntax": true
+  }
+}

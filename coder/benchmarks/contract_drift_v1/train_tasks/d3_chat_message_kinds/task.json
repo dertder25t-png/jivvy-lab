@@ -1,0 +1,18 @@
+{
+  "id": "d3_chat_message_kinds",
+  "title": "Add a poll message kind to lookup tables",
+  "failure_mode": "record_lookup_drift",
+  "prompt": "The ChatMessage union in src/types.ts gained a `poll` kind ({ id, question, options }). The project no longer type-checks and polls do not appear in the filter bar or the list. In src/helper.ts: kindLabels is a Record<MessageKind, string> (poll label \"Poll\"), kindOrder lists the kinds in display order (text, image, file, poll), countByKind returns a count per kind (zero when none), previewOf returns `Poll: <question> (<n> options)` for polls. In src/Component.tsx the filter bar shows `All (<total>)` then one button per kind in kindOrder named `<label> (<count>)`; each message shows its preview plus a kind-specific body, and a poll body is a list labelled `Options for <id>` containing one item per option. Keep the exhaustive-switch style. Editable files: src/helper.ts, src/Component.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/helper.ts",
+    "src/Component.tsx"
+  ],
+  "fixed": [
+    "src/Component.test.tsx",
+    "src/mocks/server.ts",
+    "src/types.ts"
+  ],
+  "starter_fails": "both",
+  "starter_fails_why": "tsc: Record<MessageKind,...> missing poll in kindLabels/counts and never-check fails in helper.ts and Component.tsx; vitest: kindOrder lacks poll",
+  "target_tokens": 1000
+}

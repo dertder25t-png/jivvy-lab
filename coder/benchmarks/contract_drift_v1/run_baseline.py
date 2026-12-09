@@ -28,12 +28,16 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--k", type=int, default=4); ap.add_argument("--model", default="gemma4")
     ap.add_argument("--temp", type=float, default=0.7); ap.add_argument("--max-tokens", type=int, default=4096)
+    ap.add_argument("--tasks-dir", default="tasks"); ap.add_argument("--only", default="", help="comma list of task-id prefixes, e.g. t6,t7")
     ap.add_argument("--out", default=str(HERE / "results" / "baseline.jsonl"))
     a = ap.parse_args()
     require_up(a.model)
     out = Path(a.out); out.parent.mkdir(exist_ok=True); out.write_text("")
     rows = []
-    for tdir in sorted((HERE / "tasks").iterdir()):
+    only = tuple(x for x in a.only.split(",") if x)
+    for tdir in sorted((HERE / a.tasks_dir).iterdir()):
+        if only and not tdir.name.startswith(only):
+            continue
         task = json.loads((tdir / "task.json").read_text()); prompt = build_prompt(tdir, task)
         for i in range(a.k):
             t0 = time.time()

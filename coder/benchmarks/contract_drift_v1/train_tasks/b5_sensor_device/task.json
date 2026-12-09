@@ -1,0 +1,19 @@
+{
+  "id": "b5_sensor_device",
+  "title": "Keep DeviceId and GatewayId apart across api, pairing helper and form",
+  "failure_mode": "swapped_branded_arguments",
+  "prompt": "src/types.ts defines two different branded ids, DeviceId and GatewayId, plus PairRequest and PairedDevice. Several call sites pass them in the wrong order, the request body of pairSensor does not match the contract, and the project no longer type-checks. Contracts: pairSensor(gatewayId, deviceId) POSTs JSON { gatewayId, deviceId } (a PairRequest) to /api/gateways/<gatewayId>/devices; listPaired(gatewayId) GETs the same URL; pairAndList(gatewayId, deviceId) in src/pairing.ts first lists the gateway's paired devices and throws Error(`Device <deviceId> is already paired`) if the device is present, otherwise pairs it and returns the refreshed list for that gateway. PairingForm validates the device field then the gateway field (trimmed) with the fixed parseDeviceId / parseGatewayId, showing alerts `Invalid device id` / `Invalid gateway id` without any request, then calls pairAndList and shows a status `Paired on <gatewayId>: <labels joined by \", \">`; errors show the thrown message. Fix the code so it type-checks in strict mode and the tests pass, without using type assertions (`as`), `any` or ts-ignore comments. Editable files: src/api.ts, src/pairing.ts, src/Component.tsx. Return the full contents of every file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`. The tests and mock server are fixed and visible; do not edit them.",
+  "editable": [
+    "src/api.ts",
+    "src/pairing.ts",
+    "src/Component.tsx"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/Component.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "starter_fails": "both",
+  "starter_fails_why": "tsc: pairing.ts and Component.tsx pass DeviceId where GatewayId is expected (and vice versa); vitest: wrong URLs and pairSensor body keys {gateway, device} instead of {gatewayId, deviceId}",
+  "target_tokens": 1050
+}

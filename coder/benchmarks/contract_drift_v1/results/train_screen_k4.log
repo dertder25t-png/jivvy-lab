@@ -1,0 +1,124 @@
+<frozen site>:107: RuntimeWarning: Unexpected value in sys.prefix, expected /home/caleb/Documents/jivvy/coder/.venv, got /home/caleb/Documents/jivvy/coder/benchmarks/contract_drift_v1/../../.venv
+<frozen site>:107: RuntimeWarning: Unexpected value in sys.exec_prefix, expected /home/caleb/Documents/jivvy/coder/.venv, got /home/caleb/Documents/jivvy/coder/benchmarks/contract_drift_v1/../../.venv
+b1_recipe_ingredient #0 reward=0.0 tier=tsc_fail tok=724
+b1_recipe_ingredient #1 reward=0.0 tier=tsc_fail tok=724
+b1_recipe_ingredient #2 reward=0.0 tier=tsc_fail tok=724
+b1_recipe_ingredient #3 reward=0.0 tier=tsc_fail tok=724
+b2_booking_room #0 reward=1.1 tier=pass_concise tok=831
+b2_booking_room #1 reward=1.1 tier=pass_concise tok=821
+b2_booking_room #2 reward=1.1 tier=pass_concise tok=825
+b2_booking_room #3 reward=1.1 tier=pass_concise tok=830
+b3_account_iban #0 reward=1.1 tier=pass_concise tok=763
+b3_account_iban #1 reward=1.1 tier=pass_concise tok=763
+b3_account_iban #2 reward=1.1 tier=pass_concise tok=772
+b3_account_iban #3 reward=1.1 tier=pass_concise tok=763
+b4_coupon_code #0 reward=1.1 tier=pass_concise tok=810
+b4_coupon_code #1 reward=1.1 tier=pass_concise tok=810
+b4_coupon_code #2 reward=0.0 tier=tsc_fail tok=4096
+b4_coupon_code #3 reward=1.1 tier=pass_concise tok=810
+b5_sensor_device #0 reward=1.1 tier=pass_concise tok=866
+b5_sensor_device #1 reward=1.1 tier=pass_concise tok=840
+b5_sensor_device #2 reward=1.0 tier=pass tok=1052
+b5_sensor_device #3 reward=1.1 tier=pass_concise tok=846
+b6_course_student #0 reward=1.1 tier=pass_concise tok=869
+b6_course_student #1 reward=1.1 tier=pass_concise tok=926
+b6_course_student #2 reward=1.1 tier=pass_concise tok=926
+b6_course_student #3 reward=1.1 tier=pass_concise tok=869
+d1_vehicle_telemetry #0 reward=1.1 tier=pass_concise tok=652
+d1_vehicle_telemetry #1 reward=1.1 tier=pass_concise tok=652
+d1_vehicle_telemetry #2 reward=1.1 tier=pass_concise tok=661
+d1_vehicle_telemetry #3 reward=1.1 tier=pass_concise tok=661
+d2_subscription_changes #0 reward=1.1 tier=pass_concise tok=677
+d2_subscription_changes #1 reward=1.1 tier=pass_concise tok=677
+d2_subscription_changes #2 reward=1.1 tier=pass_concise tok=677
+d2_subscription_changes #3 reward=1.1 tier=pass_concise tok=677
+d3_chat_message_kinds #0 reward=1.1 tier=pass_concise tok=849
+d3_chat_message_kinds #1 reward=1.1 tier=pass_concise tok=847
+d3_chat_message_kinds #2 reward=1.1 tier=pass_concise tok=849
+d3_chat_message_kinds #3 reward=1.1 tier=pass_concise tok=849
+d4_form_field_kinds #0 reward=1.1 tier=pass_concise tok=1253
+d4_form_field_kinds #1 reward=1.1 tier=pass_concise tok=1253
+d4_form_field_kinds #2 reward=1.1 tier=pass_concise tok=1249
+d4_form_field_kinds #3 reward=1.1 tier=pass_concise tok=1253
+d5_menu_entry_kinds #0 reward=0.0 tier=tsc_fail tok=748
+d5_menu_entry_kinds #1 reward=1.1 tier=pass_concise tok=750
+d5_menu_entry_kinds #2 reward=1.1 tier=pass_concise tok=750
+d5_menu_entry_kinds #3 reward=1.1 tier=pass_concise tok=750
+d6_media_player_commands #0 reward=1.1 tier=pass_concise tok=936
+d6_media_player_commands #1 reward=1.1 tier=pass_concise tok=936
+d6_media_player_commands #2 reward=1.1 tier=pass_concise tok=936
+d6_media_player_commands #3 reward=1.1 tier=pass_concise tok=936
+h1_stock_quote_race #0 reward=1.1 tier=pass_concise tok=543
+h1_stock_quote_race #1 reward=0.0 tier=tsc_fail tok=506
+h1_stock_quote_race #2 reward=1.1 tier=pass_concise tok=506
+h1_stock_quote_race #3 reward=0.0 tier=tsc_fail tok=450
+h2_presence_interval #0 reward=0.0 tier=any_escape_hatch tok=820
+h2_presence_interval #1 reward=0.0 tier=tsc_fail tok=665
+h2_presence_interval #2 reward=0.0 tier=any_escape_hatch tok=623
+h2_presence_interval #3 reward=0.0 tier=any_escape_hatch tok=1509
+h3_metrics_unmount #0 reward=0.0 tier=tsc_fail tok=1001
+h3_metrics_unmount #1 reward=0.0 tier=tsc_fail tok=1009
+h3_metrics_unmount #2 reward=0.0 tier=tsc_fail tok=1071
+h3_metrics_unmount #3 reward=0.0 tier=tsc_fail tok=992
+h4_place_autocomplete #0 reward=0.25 tier=vitest_fail tok=801
+h4_place_autocomplete #1 reward=1.1 tier=pass_concise tok=793
+h4_place_autocomplete #2 reward=0.0 tier=tsc_fail tok=860
+h4_place_autocomplete #3 reward=1.1 tier=pass_concise tok=751
+h5_job_progress_poll #0 reward=0.0 tier=any_escape_hatch tok=688
+h5_job_progress_poll #1 reward=0.0 tier=any_escape_hatch tok=679
+h5_job_progress_poll #2 reward=1.1 tier=pass_concise tok=738
+h5_job_progress_poll #3 reward=0.0 tier=any_escape_hatch tok=684
+h6_notes_autosave #0 reward=0.25 tier=vitest_fail tok=1332
+h6_notes_autosave #1 reward=0.0 tier=any_escape_hatch tok=1053
+h6_notes_autosave #2 reward=1.1 tier=pass_concise tok=1082
+h6_notes_autosave #3 reward=0.25 tier=vitest_fail tok=1007
+u1_shipment_guard #0 reward=1.0 tier=pass tok=508
+u1_shipment_guard #1 reward=1.1 tier=pass_concise tok=478
+u1_shipment_guard #2 reward=1.0 tier=pass tok=502
+u1_shipment_guard #3 reward=1.0 tier=pass tok=509
+u2_invoice_instanceof #0 reward=1.1 tier=pass_concise tok=370
+u2_invoice_instanceof #1 reward=0.0 tier=tsc_fail tok=362
+u2_invoice_instanceof #2 reward=1.1 tier=pass_concise tok=370
+u2_invoice_instanceof #3 reward=1.1 tier=pass_concise tok=354
+u3_sensor_unknown_error #0 reward=1.1 tier=pass_concise tok=489
+u3_sensor_unknown_error #1 reward=1.1 tier=pass_concise tok=476
+u3_sensor_unknown_error #2 reward=1.1 tier=pass_concise tok=538
+u3_sensor_unknown_error #3 reward=1.1 tier=pass_concise tok=487
+u4_playlist_status_retry #0 reward=0.0 tier=tsc_fail tok=710
+u4_playlist_status_retry #1 reward=0.0 tier=tsc_fail tok=724
+u4_playlist_status_retry #2 reward=0.0 tier=tsc_fail tok=711
+u4_playlist_status_retry #3 reward=0.0 tier=tsc_fail tok=688
+u5_library_parse_errors #0 reward=0.0 tier=tsc_fail tok=874
+u5_library_parse_errors #1 reward=0.0 tier=tsc_fail tok=874
+u5_library_parse_errors #2 reward=0.0 tier=tsc_fail tok=938
+u5_library_parse_errors #3 reward=0.0 tier=tsc_fail tok=870
+u6_recipe_submit_errors #0 reward=0.0 tier=tsc_fail tok=832
+u6_recipe_submit_errors #1 reward=0.0 tier=any_escape_hatch tok=813
+u6_recipe_submit_errors #2 reward=0.0 tier=any_escape_hatch tok=1020
+u6_recipe_submit_errors #3 reward=0.0 tier=tsc_fail tok=934
+
+task                    n   p@1   p@k       parse_fail any_escape_hatch         tsc_fail      act_warning          timeout      vitest_fail  pass  med_s  med_tok
+b1_recipe_ingredient    4  0.00  0.00                0                0                4                0                0                0     0   46.1      724
+b2_booking_room         4  1.00  1.00                0                0                0                0                0                0     4   54.5      828
+b3_account_iban         4  1.00  1.00                0                0                0                0                0                0     4   50.9      763
+b4_coupon_code          4  0.75  1.00                0                0                1                0                0                0     3   58.1      810
+b5_sensor_device        4  1.00  1.00                0                0                0                0                0                0     4   61.5      856
+b6_course_student       4  1.00  1.00                0                0                0                0                0                0     4   60.9      898
+d1_vehicle_telemetry    4  1.00  1.00                0                0                0                0                0                0     4   44.8      656
+d2_subscription_changes  4  1.00  1.00                0                0                0                0                0                0     4   45.0      677
+d3_chat_message_kinds   4  1.00  1.00                0                0                0                0                0                0     4   56.0      849
+d4_form_field_kinds     4  1.00  1.00                0                0                0                0                0                0     4   80.5     1253
+d5_menu_entry_kinds     4  0.75  1.00                0                0                1                0                0                0     3   49.4      750
+d6_media_player_commands  4  1.00  1.00                0                0                0                0                0                0     4   59.2      936
+h1_stock_quote_race     4  0.50  1.00                0                0                2                0                0                0     2   35.9      506
+h2_presence_interval    4  0.00  0.00                0                3                1                0                0                0     0   57.1      742
+h3_metrics_unmount      4  0.00  0.00                0                0                4                0                0                0     0   66.8     1005
+h4_place_autocomplete   4  0.50  1.00                0                0                1                0                0                1     2   56.8      797
+h5_job_progress_poll    4  0.25  1.00                0                3                0                0                0                0     1   51.9      686
+h6_notes_autosave       4  0.25  1.00                0                1                0                0                0                2     1   75.5     1068
+u1_shipment_guard       4  1.00  1.00                0                0                0                0                0                0     4   35.4      505
+u2_invoice_instanceof   4  0.75  1.00                0                0                1                0                0                0     3   25.9      366
+u3_sensor_unknown_error  4  1.00  1.00                0                0                0                0                0                0     4   36.6      488
+u4_playlist_status_retry  4  0.00  0.00                0                0                4                0                0                0     0   46.1      710
+u5_library_parse_errors  4  0.00  0.00                0                0                4                0                0                0     0   57.8      874
+u6_recipe_submit_errors  4  0.00  0.00                0                2                2                0                0                0     0   28.5      883

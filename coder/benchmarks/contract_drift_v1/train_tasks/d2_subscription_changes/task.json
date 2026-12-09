@@ -1,0 +1,18 @@
+{
+  "id": "d2_subscription_changes",
+  "title": "Handle a new plan change kind",
+  "failure_mode": "union_exhaustiveness",
+  "prompt": "The PlanChange union in src/types.ts gained a `pause` kind ({ id, resumeOn }). The project no longer type-checks and paused subscriptions are not shown. Required behaviour: pause sets state.status to \"paused\" and state.resumeOn to the change's resumeOn, leaving plan unchanged; it is listed as `Paused until <resumeOn>`. The page header shows `Plan: <plan> (<status>)` and, only while resumeOn is not null, `Resumes on <resumeOn>`. Upgrade and downgrade must reactivate the subscription (status \"active\", resumeOn null); cancel sets status \"cancelled\" and clears resumeOn. Changes are folded in order starting from plan \"free\". Keep the exhaustive-switch style. Editable files: src/reducer.ts, src/Component.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/reducer.ts",
+    "src/Component.tsx"
+  ],
+  "fixed": [
+    "src/Component.test.tsx",
+    "src/mocks/server.ts",
+    "src/types.ts"
+  ],
+  "starter_fails": "both",
+  "starter_fails_why": "tsc: pause not assignable to never in reducer.ts applyChange and Component.tsx describe; vitest: pause not applied",
+  "target_tokens": 800
+}

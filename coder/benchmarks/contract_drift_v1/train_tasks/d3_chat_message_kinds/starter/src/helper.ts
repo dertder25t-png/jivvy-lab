@@ -1,0 +1,30 @@
+import type { ChatMessage, MessageKind } from "./types";
+
+export const kindLabels: Record<MessageKind, string> = {
+  text: "Text",
+  image: "Image",
+  file: "File",
+};
+
+export const kindOrder: MessageKind[] = ["text", "image", "file"];
+
+export function previewOf(m: ChatMessage): string {
+  switch (m.kind) {
+    case "text":
+      return m.text;
+    case "image":
+      return `Image: ${m.alt}`;
+    case "file":
+      return `${m.name} (${m.sizeKb} KB)`;
+    default: {
+      const unhandled: never = m;
+      return unhandled;
+    }
+  }
+}
+
+export function countByKind(messages: ChatMessage[]): Record<MessageKind, number> {
+  const counts: Record<MessageKind, number> = { text: 0, image: 0, file: 0 };
+  for (const m of messages) counts[m.kind] += 1;
+  return counts;
+}

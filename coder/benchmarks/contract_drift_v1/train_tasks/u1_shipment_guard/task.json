@@ -1,0 +1,18 @@
+{
+  "id": "u1_shipment_guard",
+  "title": "Type guard for unknown JSON",
+  "failure_mode": "unknown narrowing: runtime validation of parsed JSON",
+  "starter_fails": "vitest",
+  "starter_fails_why": "fetchShipment blindly casts the JSON to Shipment, so malformed bodies render garbage instead of an 'Invalid shipment data' alert",
+  "prompt": "ShipmentCard shows a shipment loaded from http://localhost/api/shipment. The server sometimes returns malformed JSON bodies (wrong field types, an unknown status, null, missing fields) and the card currently renders them anyway. Required behaviour: in src/api.ts write and export a type guard `isShipment(value: unknown): value is Shipment` that checks the Shipment shape from src/types.ts (id is a number, carrier is a string, status is one of the three ShipmentStatus literals; extra fields are allowed). fetchShipment must read the body as `unknown`, throw `new Error(\"Invalid shipment data\")` when the guard fails, and keep throwing `new Error(`HTTP ${res.status}`)` for non-2xx responses. ShipmentCard (src/ShipmentCard.tsx) must keep rendering the carrier as a heading, 'Status: <status>', and the error message of any failure inside an element with role=\"alert\". Editable files: src/api.ts, src/ShipmentCard.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/api.ts",
+    "src/ShipmentCard.tsx"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/ShipmentCard.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "target_tokens": 500
+}

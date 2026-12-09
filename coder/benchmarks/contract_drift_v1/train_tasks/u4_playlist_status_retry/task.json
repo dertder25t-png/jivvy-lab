@@ -1,0 +1,21 @@
+{
+  "id": "u4_playlist_status_retry",
+  "title": "Playlist typed errors, status messages and retry",
+  "failure_mode": "error contract: typed error classes, status-specific messages, retry",
+  "starter_fails": "vitest",
+  "starter_fails_why": "api.ts never throws typed errors and PlaylistView shows a bare 'Failed' with no Retry button",
+  "prompt": "PlaylistView loads http://localhost/api/playlist. src/types.ts (fixed) defines PlaylistError (has status), MissingPlaylistError (404), BusyError (503, retryAfterSeconds: number | null) and the ViewState union. Required behaviour. src/api.ts: fetchPlaylist throws MissingPlaylistError on 404; BusyError on 503 carrying the Retry-After header as a number of seconds (null if the header is missing or not numeric); a plain PlaylistError(status) for any other non-2xx; otherwise returns the parsed playlist. Import the classes as values (not `import type`). src/PlaylistView.tsx: catch the rejection as `unknown` and narrow with `instanceof` (no `as`, no `any`) to the matching ViewState. UI: loading shows 'Loading\u2026'; ready shows the playlist name as a heading and the track titles; missing shows 'Playlist not found' with NO Retry button; busy shows 'Busy, try again in N seconds' (or 'Busy, try again shortly' when retryAfterSeconds is null) with a 'Retry' button; failed shows 'Could not load playlist' with a 'Retry' button. Retry reloads and shows the new outcome (possibly another error); old error text must disappear. Editable files: src/api.ts, src/PlaylistView.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/api.ts",
+    "src/PlaylistView.tsx"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/PlaylistView.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "tsconfig_extra": {
+    "verbatimModuleSyntax": true
+  },
+  "target_tokens": 800
+}

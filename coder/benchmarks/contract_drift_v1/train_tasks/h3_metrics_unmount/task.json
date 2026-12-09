@@ -1,0 +1,19 @@
+{
+  "id": "h3_metrics_unmount",
+  "title": "Metrics panel: unmount-safe loading and typed error narrowing",
+  "failure_mode": "unmount_safe_setstate_typed_error_narrowing",
+  "prompt": "MetricsPanel loads GET /api/metrics/<panel> (JSON {\"points\":[{\"t\":number,\"value\":number}]}) through useMetrics(panel), which returns {state, reload}. Required behaviour: (1) The effect must create an AbortController, pass its signal as an optional second argument to fetchMetrics(panel, signal?) (forwarded to fetch), abort in its cleanup (panel change, reload, unmount) and never call setState for a request that was aborted, so a late response for the previous panel is ignored and no error appears for a cancelled request. (2) fetchMetrics must throw the typed errors from src/types.ts: MetricsHttpError(status) for any non-ok response; MetricsParseError(field) when the body is not an object with a `points` array (field 'points') or a point lacks a numeric `t` (field 't') or numeric `value` (field 'value'); validate the parsed JSON as `unknown` without casts. Network failures stay plain errors. (3) MetricsPanel.tsx must narrow state.error with instanceof and show: for MetricsHttpError status 403 'You do not have access to this panel', status 404 'Panel not found', any other status 'Server error <status>'; for MetricsParseError 'Bad data in field <field>'; for anything else 'Unexpected failure'. Keep the existing success rendering ('Latest <panel>: <last value>', '<n> points', 'No data yet' for an empty array), the Reload button and the role=status / role=alert elements. The MetricsState type and error classes are fixed. Editable files: src/useMetrics.ts, src/api.ts, src/MetricsPanel.tsx. Tests and mocks are fixed and visible; do not edit them. Return the full contents of every file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/useMetrics.ts",
+    "src/api.ts",
+    "src/MetricsPanel.tsx"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/MetricsPanel.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "starter_fails": "vitest",
+  "starter_fails_why": "no abort on unmount/panel change, plain Error everywhere so every failure shows 'HTTP n', and no payload validation",
+  "target_tokens": 1200
+}

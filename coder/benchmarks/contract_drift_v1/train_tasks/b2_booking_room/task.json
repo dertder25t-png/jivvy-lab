@@ -1,0 +1,18 @@
+{
+  "id": "b2_booking_room",
+  "title": "Propagate branded RoomId through availability check and booking",
+  "failure_mode": "branded_type_propagation",
+  "prompt": "src/types.ts now defines a branded RoomId (with the fixed helper parseRoomId, which returns RoomId | null) and a stricter BookingRequest. The project no longer type-checks, and BookingForm must validate input before touching the network. Required behaviour on submit, in this order: trim the room id and validate it with parseRoomId, otherwise show an alert `Invalid room id`; trim the guest name and, if empty, show an alert `Guest name is required`; both failures make no network request. Then call checkAvailability with the validated RoomId; if the room is not available show an alert `Room <id> is not available` and do not book. Otherwise call createBooking with { roomId, nights: Number(selected nights), guest } and show a status `Booked <id>: <reference>`. Request failures show the thrown error message. Fix the code so it type-checks in strict mode and the tests pass, without using type assertions (`as`), `any` or ts-ignore comments. Editable files: src/api.ts, src/Component.tsx. Return the full contents of every file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`. The tests and mock server are fixed and visible; do not edit them.",
+  "editable": [
+    "src/api.ts",
+    "src/Component.tsx"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/Component.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "starter_fails": "both",
+  "starter_fails_why": "tsc: api.ts assigns raw-string LooseBooking to BookingRequest (RoomId); vitest: malformed room ids and empty guest names are sent to the API",
+  "target_tokens": 1050
+}

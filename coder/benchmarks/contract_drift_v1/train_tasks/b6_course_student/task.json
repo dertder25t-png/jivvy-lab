@@ -1,0 +1,18 @@
+{
+  "id": "b6_course_student",
+  "title": "Consume Validated<T> results in form and api client",
+  "failure_mode": "discriminated_union_results",
+  "prompt": "src/types.ts now defines Validated<T> = { ok: true; value: T } | { ok: false; error: string }, the branded StudentId and CourseCode, and fixed validators validateStudentId / validateCourseCode that return Validated<...> (they trim; the course validator also upper-cases). The project no longer type-checks. Required: lookupCourse and submitEnrollment in src/api.ts must return Validated results instead of throwing for HTTP failures: ok:true with the parsed body on success; ok:false with error `Course <code> not found` for a 404 lookup, `Lookup failed (<status>)` for other lookup failures, and `Enrollment failed (<status>)` for a failed enrollment POST. EnrollForm must use the validators' results directly: validate the student id, then the course code; on failure show an alert containing the validator's own error message and make no request. Then lookupCourse (using the validated code); on failure alert its error; if seatsLeft is 0 alert `Course <code> is full`; otherwise submitEnrollment with { studentId, courseCode } and on failure alert its error, on success show a status `Enrolled in <title>: <enrollmentId>`. Fix the code so it type-checks in strict mode and the tests pass, without using type assertions (`as`), `any` or ts-ignore comments. Editable files: src/api.ts, src/Component.tsx. Return the full contents of every file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`. The tests and mock server are fixed and visible; do not edit them.",
+  "editable": [
+    "src/api.ts",
+    "src/Component.tsx"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/Component.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "starter_fails": "both",
+  "starter_fails_why": "tsc: api.ts returns bare CourseInfo/EnrollmentReceipt where Validated<...> is required and the form treats validator results as nullable values; vitest: validator error messages/results are mishandled and HTTP errors are thrown instead of returned",
+  "target_tokens": 1000
+}

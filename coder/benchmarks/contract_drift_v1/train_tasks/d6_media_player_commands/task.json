@@ -1,0 +1,19 @@
+{
+  "id": "d6_media_player_commands",
+  "title": "Handle a new setSpeed command in three places",
+  "failure_mode": "union_exhaustiveness",
+  "prompt": "The Command union in src/types.ts gained `setSpeed` ({ rate }). The project no longer type-checks and the new command does nothing. Required: the reducer (src/reducer.ts) sets state.speed to rate clamped into 0.5..2 (every command is also appended to history); describeCommand (src/helpers.ts) returns `Speed <rate>x`; in src/Component.tsx setSpeed belongs to the \"settings\" group like setVolume, and the panel shows `Speed: <speed>x`. Keep the exhaustive-switch style. Editable files: src/reducer.ts, src/helpers.ts, src/Component.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/reducer.ts",
+    "src/helpers.ts",
+    "src/Component.tsx"
+  ],
+  "fixed": [
+    "src/Component.test.tsx",
+    "src/mocks/server.ts",
+    "src/types.ts"
+  ],
+  "starter_fails": "both",
+  "starter_fails_why": "tsc: setSpeed not assignable to never in reducer.ts, helpers.ts and Component.tsx; vitest: speed stays 1 and no log text",
+  "target_tokens": 1050
+}

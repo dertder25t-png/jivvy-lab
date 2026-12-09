@@ -1,0 +1,22 @@
+{
+  "id": "u5_library_parse_errors",
+  "title": "Validate unknown catalog JSON and map error classes to UI",
+  "failure_mode": "unknown narrowing + error contract: parse unknown JSON, typed errors, retry",
+  "starter_fails": "vitest",
+  "starter_fails_why": "parseBooks just casts, api.ts ignores res.ok, and BookShelf shows a bare 'Failed' with no empty/unreadable/offline states or Retry",
+  "prompt": "BookShelf shows the library catalog from http://localhost/api/catalog. src/types.ts (fixed) defines Book, CatalogHttpError (has status), CatalogParseError and the ShelfState union. Required behaviour. src/parse.ts: parseBooks(json: unknown): Book[] must validate the unknown JSON: it must be an array and EVERY entry must be an object with string isbn, string title and number pages (extra fields allowed); otherwise throw CatalogParseError. Narrow with typeof/in/Array.isArray/type guards - no `as` casts, no `any`. src/api.ts: fetchBooks throws CatalogHttpError(status) for any non-2xx response, otherwise returns parseBooks of the JSON. Import classes as values. src/BookShelf.tsx: reload through a function so a 'Retry' button can call it; catch the rejection as `unknown` and narrow with `instanceof`. Mapping: success with at least one book lists '<title> (<pages> pages)'; success with an empty array, or CatalogHttpError with status 404, shows 'The catalog is empty' (no Retry button); CatalogParseError shows 'Unreadable catalog' with a 'Retry' button; any other failure (other HTTP status, network error) shows 'Library offline' with a 'Retry' button. Retry reloads and shows the new outcome; old error text must disappear. Editable files: src/parse.ts, src/api.ts, src/BookShelf.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/parse.ts",
+    "src/api.ts",
+    "src/BookShelf.tsx"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/BookShelf.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "tsconfig_extra": {
+    "verbatimModuleSyntax": true
+  },
+  "target_tokens": 950
+}

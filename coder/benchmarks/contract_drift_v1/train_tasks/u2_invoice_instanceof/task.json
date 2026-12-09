@@ -1,0 +1,21 @@
+{
+  "id": "u2_invoice_instanceof",
+  "title": "Value import of an error class for instanceof",
+  "failure_mode": "unknown narrowing: instanceof on a class imported with import type",
+  "starter_fails": "tsc",
+  "starter_fails_why": "InvoiceError is imported with `import type` in api.ts and InvoicePanel.tsx but used as a value (new / instanceof)",
+  "prompt": "The invoice screen fails to compile and crashes at runtime. src/types.ts (fixed) exports the class InvoiceError (fields status and message) next to the Invoice interface. src/api.ts throws InvoiceError for non-2xx responses and src/InvoicePanel.tsx catches the failure as `unknown` and uses `instanceof InvoiceError` to show 'Invoice problem (<status>): <message>'; any other failure (for example a network error) shows 'Unexpected failure'. The project uses verbatimModuleSyntax, so classes used at runtime must be imported as values while pure types (Invoice) must stay `import type`. Fix the imports/code so that it type-checks and behaves as described. Keep `catch (err: unknown)` and do not use `as` casts or `any`. Editable files: src/api.ts, src/InvoicePanel.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/api.ts",
+    "src/InvoicePanel.tsx"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/InvoicePanel.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "tsconfig_extra": {
+    "verbatimModuleSyntax": true
+  },
+  "target_tokens": 450
+}

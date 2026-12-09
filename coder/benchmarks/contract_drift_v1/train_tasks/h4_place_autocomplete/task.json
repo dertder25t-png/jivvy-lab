@@ -1,0 +1,19 @@
+{
+  "id": "h4_place_autocomplete",
+  "title": "City autocomplete: cancel superseded lookups, typed status errors",
+  "failure_mode": "async_race_abort_typed_error",
+  "prompt": "PlaceInput suggests cities for the text typed in the City box via usePlaceSuggestions(prefix), which calls GET /api/places?prefix=<text>. Problems: a slow response for an older prefix can arrive after the response for the current prefix (or after the box was cleared) and overwrite or resurrect suggestions, and failures are not distinguished. Required behaviour: the hook trims the prefix; if its length is below MIN_PREFIX (src/types.ts) it makes no request and returns idlePlaces; otherwise it returns {status:'loading', prefix} then {status:'success', prefix, places} or {status:'error', prefix, error: PlaceError}. Every superseded, cleared or unmounted lookup must be cancelled with an AbortController (pass the signal to fetchPlaces(prefix, signal?) as an optional second argument, forwarded to fetch) and a cancelled lookup must never set an error or a stale loading/success state. fetchPlaces must throw the PlaceError class from src/types.ts with the HTTP status for any non-ok response, with status 0 if fetch itself rejects, and must rethrow abort errors unchanged. PlaceInput.tsx must render: for success with no places the text 'No places match'; for success with places a list with one <li> per place formatted '<name>, <region>'; for an error with status 429 the alert text 'Too many lookups, slow down', and for any other error the alert text 'Lookup failed (<status>)'; keep the role=status loading line. Types and the PlaceError class are fixed. Editable files: src/usePlaceSuggestions.ts, src/api.ts, src/PlaceInput.tsx. Tests and mocks are fixed and visible; do not edit them. Return the full contents of every file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/usePlaceSuggestions.ts",
+    "src/api.ts",
+    "src/PlaceInput.tsx"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/PlaceInput.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "starter_fails": "vitest",
+  "starter_fails_why": "no AbortController so stale/cleared lookups resurface, api loses the HTTP status, component lacks the empty and 429 messages",
+  "target_tokens": 950
+}

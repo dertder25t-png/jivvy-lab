@@ -1,0 +1,19 @@
+{
+  "id": "t9_generic_hook_contract",
+  "title": "Generic abortable resource hook with typed errors (weather forecast)",
+  "failure_mode": "generic hook contract: typed errors + abort on dep change (stale overwrite)",
+  "starter_fails": "both",
+  "starter_fails_why": "starter hook has one type param and error: unknown, so Component/tests fail tsc (error.status, useResource<_, E>); it also has no abort so a slow old response overwrites the newer city",
+  "prompt": "ForecastPanel (src/Component.tsx) shows the weather for the selected city (buttons Oslo, Lima, Atlantis) using the generic hook in src/useResource.ts. Symptoms: switching cities quickly lets a slow, older response overwrite the newer city's forecast, and the component cannot tell error kinds apart (it only sees an untyped error), so the project does not compile. Required contract: useResource must be `useResource<T, E extends Error>(fetcher: (signal: AbortSignal) => Promise<T>, deps: readonly unknown[]): ResourceState<T, E>` where ResourceState is the type exported from src/types.ts (status 'loading' | 'success' with data | 'error' with error of type E). It runs the fetcher whenever deps change, passing an AbortSignal; the previous request's AbortController must be aborted when deps change and on unmount; the state resets to 'loading' on each new request; a request that was aborted must never update state, neither with data nor as an error. fetchForecast(city, signal) in src/api.ts must pass the signal to fetch and throw the classes from src/types.ts: NotFoundError(city) on HTTP 404, ApiError(message, status) on any other non-OK status, NetworkError when fetch itself fails (a rejected fetch that is not an AbortError); an AbortError must be rethrown unchanged. ForecastPanel calls useResource<Forecast, ApiError> and renders: while loading <p role='status'>Loading forecast...</p>; on success <p> with exactly `<city>: <tempC> C, <summary>` (e.g. 'Oslo: -2 C, snow'); on error <p role='alert'> with: for NotFoundError `No forecast for \"<city>\"` (city taken from the error), for NetworkError 'Network unavailable, check your connection', otherwise `Server error (status <status>)`. The initial city is Oslo. Editable files: src/useResource.ts, src/Component.tsx, src/api.ts. Tests, mocks and types are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/useResource.ts",
+    "src/Component.tsx",
+    "src/api.ts"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/Component.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "target_tokens": 1000
+}

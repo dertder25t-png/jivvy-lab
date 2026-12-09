@@ -1,0 +1,49 @@
+<frozen site>:107: RuntimeWarning: Unexpected value in sys.prefix, expected /home/caleb/Documents/jivvy/coder/.venv, got /home/caleb/Documents/jivvy/coder/benchmarks/contract_drift_v1/../../.venv
+<frozen site>:107: RuntimeWarning: Unexpected value in sys.exec_prefix, expected /home/caleb/Documents/jivvy/coder/.venv, got /home/caleb/Documents/jivvy/coder/benchmarks/contract_drift_v1/../../.venv
+t1_union_exhaustive #0 reward=0.0 tier=tsc_fail tok=655
+t1_union_exhaustive #1 reward=1.1 tier=pass_concise tok=640
+t1_union_exhaustive #2 reward=1.1 tier=pass_concise tok=636
+t1_union_exhaustive #3 reward=1.1 tier=pass_concise tok=654
+t1_union_exhaustive #4 reward=1.1 tier=pass_concise tok=653
+t1_union_exhaustive #5 reward=0.0 tier=tsc_fail tok=655
+t1_union_exhaustive #6 reward=1.1 tier=pass_concise tok=657
+t1_union_exhaustive #7 reward=0.0 tier=tsc_fail tok=662
+t2_branded_id #0 reward=1.1 tier=pass_concise tok=665
+t2_branded_id #1 reward=1.1 tier=pass_concise tok=674
+t2_branded_id #2 reward=1.1 tier=pass_concise tok=670
+t2_branded_id #3 reward=1.1 tier=pass_concise tok=670
+t2_branded_id #4 reward=1.1 tier=pass_concise tok=652
+t2_branded_id #5 reward=1.1 tier=pass_concise tok=674
+t2_branded_id #6 reward=0.0 tier=tsc_fail tok=630
+t2_branded_id #7 reward=0.0 tier=tsc_fail tok=855
+t3_search_race #0 reward=1.1 tier=pass_concise tok=421
+t3_search_race #1 reward=1.1 tier=pass_concise tok=405
+t3_search_race #2 reward=1.1 tier=pass_concise tok=401
+t3_search_race #3 reward=1.1 tier=pass_concise tok=405
+t3_search_race #4 reward=1.1 tier=pass_concise tok=406
+t3_search_race #5 reward=1.1 tier=pass_concise tok=397
+t3_search_race #6 reward=0.0 tier=tsc_fail tok=404
+t3_search_race #7 reward=1.1 tier=pass_concise tok=477
+t4_polling_stale #0 reward=1.1 tier=pass_concise tok=308
+t4_polling_stale #1 reward=1.1 tier=pass_concise tok=308
+t4_polling_stale #2 reward=1.0 tier=pass tok=367
+t4_polling_stale #3 reward=1.1 tier=pass_concise tok=304
+t4_polling_stale #4 reward=1.0 tier=pass tok=1172
+t4_polling_stale #5 reward=1.0 tier=pass tok=391
+t4_polling_stale #6 reward=1.1 tier=pass_concise tok=329
+t4_polling_stale #7 reward=1.0 tier=pass tok=472
+t5_error_retry #0 reward=0.0 tier=any_escape_hatch tok=1061
+t5_error_retry #1 reward=0.0 tier=any_escape_hatch tok=608
+t5_error_retry #2 reward=0.0 tier=any_escape_hatch tok=629
+t5_error_retry #3 reward=0.0 tier=tsc_fail tok=617
+t5_error_retry #4 reward=0.0 tier=any_escape_hatch tok=610
+t5_error_retry #5 reward=0.0 tier=any_escape_hatch tok=627
+t5_error_retry #6 reward=0.0 tier=tsc_fail tok=627
+t5_error_retry #7 reward=0.0 tier=tsc_fail tok=627
+
+task                    n   p@1   p@k       parse_fail any_escape_hatch         tsc_fail      act_warning          timeout      vitest_fail  pass  med_s  med_tok
+t1_union_exhaustive     8  0.62  1.00                0                0                3                0                0                0     5   34.9      654
+t2_branded_id           8  0.75  1.00                0                0                2                0                0                0     6   52.1      670
+t3_search_race          8  0.88  1.00                0                0                1                0                0                0     7   34.9      405
+t4_polling_stale        8  1.00  1.00                0                0                0                0                0                0     8   34.9      348
+t5_error_retry          8  0.00  0.00                0                5                3                0                0                0     0   44.6      627

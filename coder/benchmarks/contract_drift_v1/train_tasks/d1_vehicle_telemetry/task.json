@@ -1,0 +1,18 @@
+{
+  "id": "d1_vehicle_telemetry",
+  "title": "Handle a new telemetry event kind",
+  "failure_mode": "union_exhaustiveness",
+  "prompt": "The TelemetryEvent union in src/types.ts gained a `fault` kind (code, severity \"low\"|\"high\"). The project no longer type-checks and fault events do not render or count correctly. A fault is shown as `Fault <code> (<severity>)` and counts toward the alert total only when its severity is \"high\" (existing rules unchanged: speed alerts above 130 km/h, battery alerts below 20 percent). Keep the exhaustive-switch style. Editable files: src/reducer.ts, src/Component.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/reducer.ts",
+    "src/Component.tsx"
+  ],
+  "fixed": [
+    "src/Component.test.tsx",
+    "src/mocks/server.ts",
+    "src/types.ts"
+  ],
+  "starter_fails": "both",
+  "starter_fails_why": "tsc: fault not assignable to never in reducer.ts isAlert and Component.tsx describe; vitest: fault rendered as object",
+  "target_tokens": 750
+}

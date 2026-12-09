@@ -1,0 +1,19 @@
+{
+  "id": "h2_presence_interval",
+  "title": "Chat presence polling: interval cleanup and stale closures",
+  "failure_mode": "interval_leak_stale_closure",
+  "prompt": "PresencePanel shows who is online in a chat room by polling GET /api/rooms/<room>/presence every intervalMs through the usePresence(room, intervalMs, active) hook. Problems: polling never stops (intervals leak after switching room, pausing, or unmounting), the hook keeps polling the room it was first mounted with, and late responses for a room that was left can still overwrite the screen. Required behaviour: while `active` is true, poll immediately and then every intervalMs for the current `room`; when room, intervalMs or active changes, or on unmount, stop the old interval and cancel the in-flight request with an AbortController (forward its signal to fetchPresence(room, signal?)) and ignore anything that settles after cancellation; when `active` is false make no requests and leave the state unchanged; a room change shows {status:'loading', room} until the first response, but re-activating the same room keeps showing its last success until the next response arrives. A failed poll sets {status:'error', room, error: PresenceError} (class in src/types.ts, status = HTTP status) and polling continues, so a later successful poll replaces the error with {status:'success', room, online}. fetchPresence must throw PresenceError with the response status for any non-ok response, and must let abort errors pass through. The state type PresenceState and PresencePanel.tsx are fixed. Editable files: src/usePresence.ts, src/api.ts. Tests and mocks are fixed and visible; do not edit them. Return the full contents of every file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/usePresence.ts",
+    "src/api.ts"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/PresencePanel.tsx",
+    "src/PresencePanel.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "starter_fails": "vitest",
+  "starter_fails_why": "setInterval never cleared with [] deps (leaks, stuck on first room, ignores active) and api throws plain Error so the 503 status is lost",
+  "target_tokens": 650
+}

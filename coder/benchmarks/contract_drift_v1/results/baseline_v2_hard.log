@@ -1,0 +1,49 @@
+<frozen site>:107: RuntimeWarning: Unexpected value in sys.prefix, expected /home/caleb/Documents/jivvy/coder/.venv, got /home/caleb/Documents/jivvy/coder/benchmarks/contract_drift_v1/../../.venv
+<frozen site>:107: RuntimeWarning: Unexpected value in sys.exec_prefix, expected /home/caleb/Documents/jivvy/coder/.venv, got /home/caleb/Documents/jivvy/coder/benchmarks/contract_drift_v1/../../.venv
+t10_msw_retry_backoff #0 reward=0.0 tier=tsc_fail tok=771
+t10_msw_retry_backoff #1 reward=1.1 tier=pass_concise tok=791
+t10_msw_retry_backoff #2 reward=0.0 tier=tsc_fail tok=779
+t10_msw_retry_backoff #3 reward=1.1 tier=pass_concise tok=784
+t10_msw_retry_backoff #4 reward=1.1 tier=pass_concise tok=793
+t10_msw_retry_backoff #5 reward=0.0 tier=tsc_fail tok=776
+t10_msw_retry_backoff #6 reward=1.1 tier=pass_concise tok=787
+t10_msw_retry_backoff #7 reward=0.0 tier=tsc_fail tok=774
+t6_unknown_json_parse #0 reward=0.0 tier=tsc_fail tok=800
+t6_unknown_json_parse #1 reward=0.0 tier=tsc_fail tok=824
+t6_unknown_json_parse #2 reward=0.0 tier=tsc_fail tok=793
+t6_unknown_json_parse #3 reward=0.0 tier=tsc_fail tok=842
+t6_unknown_json_parse #4 reward=0.0 tier=tsc_fail tok=815
+t6_unknown_json_parse #5 reward=0.0 tier=any_escape_hatch tok=4096
+t6_unknown_json_parse #6 reward=0.0 tier=tsc_fail tok=4096
+t6_unknown_json_parse #7 reward=0.0 tier=tsc_fail tok=821
+t7_value_vs_type_import #0 reward=0.0 tier=tsc_fail tok=915
+t7_value_vs_type_import #1 reward=0.0 tier=tsc_fail tok=915
+t7_value_vs_type_import #2 reward=0.0 tier=tsc_fail tok=915
+t7_value_vs_type_import #3 reward=0.0 tier=tsc_fail tok=976
+t7_value_vs_type_import #4 reward=0.0 tier=tsc_fail tok=936
+t7_value_vs_type_import #5 reward=0.0 tier=tsc_fail tok=902
+t7_value_vs_type_import #6 reward=0.0 tier=tsc_fail tok=936
+t7_value_vs_type_import #7 reward=1.1 tier=pass_concise tok=992
+t8_nested_union_drift #0 reward=1.1 tier=pass_concise tok=1198
+t8_nested_union_drift #1 reward=1.1 tier=pass_concise tok=1203
+t8_nested_union_drift #2 reward=1.1 tier=pass_concise tok=1198
+t8_nested_union_drift #3 reward=1.1 tier=pass_concise tok=1216
+t8_nested_union_drift #4 reward=1.1 tier=pass_concise tok=1203
+t8_nested_union_drift #5 reward=1.1 tier=pass_concise tok=1198
+t8_nested_union_drift #6 reward=1.1 tier=pass_concise tok=1198
+t8_nested_union_drift #7 reward=1.1 tier=pass_concise tok=1198
+t9_generic_hook_contract #0 reward=0.0 tier=any_escape_hatch tok=895
+t9_generic_hook_contract #1 reward=0.0 tier=tsc_fail tok=894
+t9_generic_hook_contract #2 reward=1.0 tier=pass tok=1043
+t9_generic_hook_contract #3 reward=1.1 tier=pass_concise tok=910
+t9_generic_hook_contract #4 reward=1.0 tier=pass tok=1069
+t9_generic_hook_contract #5 reward=1.1 tier=pass_concise tok=876
+t9_generic_hook_contract #6 reward=1.1 tier=pass_concise tok=943
+t9_generic_hook_contract #7 reward=0.0 tier=tsc_fail tok=873
+
+task                    n   p@1   p@k       parse_fail any_escape_hatch         tsc_fail      act_warning          timeout      vitest_fail  pass  med_s  med_tok
+t10_msw_retry_backoff   8  0.50  1.00                0                0                4                0                0                0     4   16.6      782
+t6_unknown_json_parse   8  0.00  0.00                0                1                7                0                0                0     0   15.7      822
+t7_value_vs_type_import  8  0.12  1.00                0                0                7                0                0                0     1   18.2      926
+t8_nested_union_drift   8  1.00  1.00                0                0                0                0                0                0     8   20.8     1198
+t9_generic_hook_contract  8  0.62  1.00                0                1                2                0                0                0     5   18.0      902

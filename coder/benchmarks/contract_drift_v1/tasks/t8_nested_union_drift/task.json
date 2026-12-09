@@ -1,0 +1,19 @@
+{
+  "id": "t8_nested_union_drift",
+  "title": "Two-level discriminated union drift (order lifecycle)",
+  "failure_mode": "nested union exhaustiveness: new inner and outer variants",
+  "starter_fails": "both",
+  "starter_fails_why": "types.ts added voucher payment and refunded state/action; reducer, helpers and component switches fail tsc never-checks and tests for the new variants fail",
+  "prompt": "OrderPanel (src/Component.tsx) shows an order's lifecycle. src/types.ts was just updated: PaymentInfo gained a third inner variant {method:'voucher', code} and OrderState gained a fourth outer variant {status:'refunded', amount, reason}; OrderAction gained {type:'refund', amount, reason}. Nothing handles the new variants yet, so the project no longer compiles and the new behaviour is missing. Update the three editable files so every switch is exhaustive at BOTH levels (keep the `never` checks) and the behaviour is: describeOrder(state) returns 'Awaiting payment' (pending); 'Paid by card ending <last4>', 'Paid by bank transfer from <iban>', 'Paid with voucher <code>' (paid); 'Shipped via <carrier> (tracking <tracking>)' (shipped); 'Refunded $<amount to 2 decimals>: <reason>' (refunded, e.g. 'Refunded $12.50: damaged'). canCancel(state): true for pending and for paid by card or bank; false for paid by voucher, shipped and refunded. orderReducer: pay only from pending; ship only from paid; refund from paid or shipped (any other state is returned unchanged, same object); cancel only when canCancel(state) is true, returning {status:'pending'}. OrderPanel: heading text 'Order pending' / 'Order paid' / 'Order shipped' / 'Order refunded'; a <p role='status'> with describeOrder(state); while paid, a <span aria-label='payment method'> containing CARD, BANK or VOUCHER; buttons 'Pay by card', 'Pay by bank', 'Pay with voucher', 'Ship order', 'Refund', 'Cancel order' dispatching respectively pay with DEMO_CARD / DEMO_BANK / DEMO_VOUCHER, ship with DEMO_SHIPMENT, refund with DEMO_REFUND, cancel (all DEMO_* constants are exported from src/types.ts); 'Cancel order' is disabled when canCancel(state) is false. Exports must stay: orderReducer (src/reducer.ts), describeOrder and canCancel (src/helpers.ts), OrderPanel (src/Component.tsx). Editable files: src/reducer.ts, src/helpers.ts, src/Component.tsx. Tests and types are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/reducer.ts",
+    "src/helpers.ts",
+    "src/Component.tsx"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/Component.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "target_tokens": 1600
+}

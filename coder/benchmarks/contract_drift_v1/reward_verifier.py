@@ -124,6 +124,11 @@ def _build_workspace(task_dir: Path, task: dict, model_files: dict[str, str], ro
         else:
             shutil.copy2(item, dest)
     shutil.copytree(task_dir / "starter" / "src", root / "src", dirs_exist_ok=True)
+    extra = task.get("tsconfig_extra")  # optional per-task compilerOptions (e.g. verbatimModuleSyntax)
+    if extra:
+        tc = json.loads((root / "tsconfig.json").read_text())
+        tc["compilerOptions"].update(extra)
+        (root / "tsconfig.json").write_text(json.dumps(tc))
     editable = set(task.get("editable", []))
     ignored = []
     for rel, content in model_files.items():

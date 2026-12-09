@@ -1,0 +1,19 @@
+{
+  "id": "h5_job_progress_poll",
+  "title": "Job progress polling: interval cleanup, stop when done, latest callback",
+  "failure_mode": "interval_leak_stale_closure",
+  "prompt": "JobTracker follows a background job by polling GET /api/jobs/<jobId>/progress every intervalMs through useJobProgress(jobId, intervalMs, onDone). The component passes a fresh inline onDone on every render that appends to a list of finished jobs. Problems: polling never stops (intervals leak after switching job or unmounting, and polling carries on after the job is done), the hook is stuck on the first job, and onDone sees outdated state so earlier finished jobs vanish from the list. Required behaviour: poll immediately, then every intervalMs, for the current jobId; restart only when jobId or intervalMs changes (a new onDone callback on each render must NOT restart polling or trigger extra requests); on cleanup (job change, unmount) stop the interval and cancel the in-flight request with an AbortController (forward the signal to fetchJobProgress(jobId, signal?)) and ignore anything that settles afterwards. A job change shows {status:'loading', jobId} until the first response. A response is stored as {status:'success', jobId, progress}; when progress.phase is 'done' stop polling and call the most recent onDone exactly once with that progress. Any failure stops polling and sets {status:'error', jobId, error: JobError} (class in src/types.ts, status = HTTP status, 0 for non-HTTP failures); fetchJobProgress must throw JobError with the response status for non-ok responses and let abort errors pass through. JobState and JobTracker.tsx are fixed. Editable files: src/useJobProgress.ts, src/api.ts. Tests and mocks are fixed and visible; do not edit them. Return the full contents of every file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/useJobProgress.ts",
+    "src/api.ts"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/JobTracker.tsx",
+    "src/JobTracker.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "starter_fails": "vitest",
+  "starter_fails_why": "uncleared setInterval with [] deps never stops, stuck on first job, stale onDone closure, api loses the HTTP status",
+  "target_tokens": 750
+}
