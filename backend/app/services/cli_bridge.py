@@ -471,6 +471,9 @@ def _build_cli_command(
     elif agent == "claude":
         claude_mode = "bypassPermissions" if eff_mode in ("auto", "bypassPermissions") else eff_mode
         cmd = [cli_bin, "-p", full_prompt, "--output-format", out_fmt, "--permission-mode", claude_mode]
+        # Lab agents use only built-in tools (Bash/Read/Edit); skip the user's global MCP servers,
+        # whose tool lists and instructions would otherwise be sent with every call.
+        cmd.append("--strict-mcp-config")
         if conv:
             cmd.extend(["--resume", conv])
         if stream:

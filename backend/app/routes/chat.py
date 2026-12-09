@@ -727,6 +727,9 @@ def send_chat(req: ChatSendReq) -> dict[str, Any]:
     conv_id = None if req.reset_conversation else (
         req.conversation_id or (_get_session_conversation_id(req.session_id, target_agent) if req.include_history else None)
     )
+    if conv_id and history_block:
+        # Resumed CLI conversation already holds this history; don't resend it.
+        role, prompt, target_agent, builder_agent = _prepare_chat_prompt(req, "")
     meta: dict[str, Any] = {
         "builder_agent": builder_agent,
         "planner_agent": target_agent,
@@ -801,6 +804,9 @@ def send_chat_async(req: ChatSendReq) -> dict[str, Any]:
     conv_id = None if (req.reset_conversation or compacted_reset) else (
         req.conversation_id or (_get_session_conversation_id(req.session_id, target_agent) if req.include_history else None)
     )
+    if conv_id and history_block:
+        # Resumed CLI conversation already holds this history; don't resend it.
+        role, prompt, target_agent, builder_agent = _prepare_chat_prompt(req, "")
     job_id = _main._launch_chat_stream_job(
         session_id=req.session_id,
         target_agent=target_agent,
