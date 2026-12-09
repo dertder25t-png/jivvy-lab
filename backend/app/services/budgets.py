@@ -203,11 +203,11 @@ def parse_usage(text: str) -> dict[str, Any] | None:
 _last_usage_at = 0.0
 
 
-def colab_usage(force: bool = False) -> dict[str, Any] | None:
-    """Run `colab usage` (free) at most every 10 min unless forced; store a snapshot. Returns snapshot or None."""
+def colab_usage(force: bool = False, max_age: float | None = None) -> dict[str, Any] | None:
+    """Run `colab usage` (free) at most every max_age s (default 10 min) unless forced; store a snapshot."""
     global _last_usage_at
     now = time.time()
-    if not force and now - _last_usage_at < USAGE_EVERY_S:
+    if not force and now - _last_usage_at < (USAGE_EVERY_S if max_age is None else max_age):
         return last_snapshot()
     binp = colab_bin()
     if not binp:
@@ -264,14 +264,36 @@ def colab_spent_today() -> float:
         raise
 
 
-def colab_used_today() -> float:
-    """Conservative: the larger of measured spend and CU estimates reserved at session start."""
+SNAP_FRESH_S = 900
+
+
+def snapshot_age_s(snap: dict[str, Any] | None) -> float | None:
+    try:
+        return (datetime.now(timezone.utc) - datetime.fromisoformat(snap["created_at"])).total_seconds()
+    except Exception:
+        return None
+
+
+def colab_usage_parts() -> dict[str, Any]:
+    """Real (CLI-measured) spend, ledger estimate, and the number the gate uses."""
     est = sum(float(r["amount"]) for r in _today_rows("colab"))  # if this fails too, check() fails closed
     try:
-        spent = colab_spent_today()
+        real: float | None = colab_spent_today()
     except Exception:
-        spent = 0.0  # measured spend unavailable: the ledger estimate stands in
-    return round(max(spent, est), 3)
+        real = None
+    snap = last_snapshot()
+    age = snapshot_age_s(snap)
+    idle_fresh = bool(snap and age is not None and age < SNAP_FRESH_S and int(snap.get("active") or 0) == 0)
+    if idle_fresh and real is not None:
+        used, source = real, "cli"
+    else:
+        used, source = max(real or 0.0, est), ("cli" if real is not None and snap and age is not None and age < SNAP_FRESH_S else "estimate")
+    return {"used": round(used, 3), "real": real, "est": round(est, 3), "source": source}
+
+
+def colab_used_today() -> float:
+    """Gate number: real spend only when a fresh snapshot shows nothing running; else max(real, estimate)."""
+    return colab_usage_parts()["used"]
 
 
 # ---------------------------------------------------------------- caps
@@ -411,7 +433,12 @@ def set_colab_meta(meta: dict[str, Any]) -> None:
 
 def summary() -> dict[str, Any]:
     snap = last_snapshot()
+    parts = colab_usage_parts()
+    real = parts["real"]
     return {
+        "colab_cu_spent_real": real if (real is not None and snap) else None,
+        "colab_cu_pending_est": parts["est"],
+        "colab_usage_source": parts["source"] if snap else "estimate",
         "colab_cu_used": used_today("colab"), "colab_cu_cap": effective_daily_cap("colab"),
         "agent_turns_used": int(used_today("agent_turn")), "agent_turns_cap": effective_daily_cap("agent_turn"),
         "boosts": today_boosts(),

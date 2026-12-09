@@ -65,3 +65,22 @@ def test_spent_error_falls_back_to_ledger(monkeypatch) -> None:
     monkeypatch.setattr(bg, "colab_spent_today", lambda: (_ for _ in ()).throw(RuntimeError("x")))
     monkeypatch.setattr(bg, "_today_rows", lambda kind: [{"amount": 3.0}])
     assert bg.colab_used_today() == 3.0
+
+
+def _usage_parts(monkeypatch, *, active, age_s, real=3.0, est=12.0):
+    from datetime import datetime, timedelta, timezone
+    ts = (datetime.now(timezone.utc) - timedelta(seconds=age_s)).isoformat()
+    monkeypatch.setattr(bg, "last_snapshot", lambda: {"created_at": ts, "active": active, "balance": 100.0})
+    monkeypatch.setattr(bg, "colab_spent_today", lambda: real)
+    monkeypatch.setattr(bg, "_today_rows", lambda kind: [{"amount": est}])
+    return bg.colab_usage_parts()
+
+
+def test_gate_uses_real_when_fresh_and_idle(monkeypatch) -> None:
+    p = _usage_parts(monkeypatch, active=0, age_s=60)
+    assert p["used"] == 3.0 and p["source"] == "cli" and p["est"] == 12.0
+
+
+def test_gate_uses_max_when_active_or_stale(monkeypatch) -> None:
+    assert _usage_parts(monkeypatch, active=1, age_s=60)["used"] == 12.0
+    assert _usage_parts(monkeypatch, active=0, age_s=3600)["used"] == 12.0

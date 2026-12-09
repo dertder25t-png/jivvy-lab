@@ -949,8 +949,10 @@ def check_colab_budget() -> list[str]:
     binp = bg.colab_bin()
     if not binp:
         return acts
-    snap = bg.colab_usage()  # throttled to once per 10 min
     meta = bg.colab_meta()
+    prev = bg.last_snapshot()
+    busy = bool(meta) or bool(prev and int(prev.get("active") or 0) > 0)
+    snap = bg.colab_usage(max_age=120 if busy else bg.USAGE_EVERY_S)  # 2 min while busy, else 10 min
     now = time.time()
     changed = False
     for name, m in list(meta.items()):

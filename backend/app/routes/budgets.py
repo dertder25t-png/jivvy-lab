@@ -32,8 +32,10 @@ class BoostReq(BaseModel):
 
 @router.get("/api/budgets")
 def get_budgets() -> dict[str, Any]:
-    return {"settings": bg.get_settings(), "bounds": bg.HARD_BOUNDS, "today": bg.summary(),
-            "colab": bg.summary()["colab"], "ledger": bg.recent_ledger(30)}
+    bg.colab_usage(max_age=60)  # refresh real usage if snapshot is >60 s old (30 s CLI timeout)
+    summ = bg.summary()
+    return {"settings": bg.get_settings(), "bounds": bg.HARD_BOUNDS, "today": summ,
+            "colab": summ["colab"], "ledger": bg.recent_ledger(30)}
 
 
 @router.post("/api/budgets")

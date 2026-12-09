@@ -328,7 +328,7 @@ interface BudgetSettings {
 interface BudgetsData {
   settings: BudgetSettings;
   bounds: { colab_cu_per_day: number; colab_max_session_h: number; auto_agent_turns_per_day: number; untracked_job_max_h: number };
-  today: { colab_cu_used: number; colab_cu_cap: number; agent_turns_used: number; agent_turns_cap: number; boosts: BudgetRow[] };
+  today: { colab_cu_spent_real?: number | null; colab_cu_pending_est?: number; colab_usage_source?: string; colab_cu_used: number; colab_cu_cap: number; agent_turns_used: number; agent_turns_cap: number; boosts: BudgetRow[] };
   colab: { balance: number | null; rate_per_h: number | null; active: number; last_snapshot_at: string | null };
   ledger: BudgetRow[];
 }
@@ -447,7 +447,22 @@ function BudgetsSection({ compact }: { compact: boolean }) {
       {err && !d && <p className="text-xs text-rose-400">{err}</p>}
       {d && (
         <>
-          <BudgetBar label="Colab today" used={d.today.colab_cu_used} cap={d.today.colab_cu_cap} base={d.settings.colab_cu_per_day} unit="CU" />
+          {(() => {
+            const t = d.today, c = d.colab, real = t.colab_cu_spent_real, cli = t.colab_usage_source === 'cli' && real != null && c.last_snapshot_at;
+            return (
+              <>
+                <BudgetBar label={cli ? 'Colab today' : 'Colab today (estimate, colab CLI unavailable)'} used={cli ? (real as number) : t.colab_cu_used} cap={t.colab_cu_cap} base={d.settings.colab_cu_per_day} unit="CU" />
+                {cli && (
+                  <p className="text-[10px] text-zinc-500">
+                    Live from colab CLI: balance {fmt(c.balance)} CU · rate {fmt(c.rate_per_h)}/hr · {c.active ?? 0} active · checked {c.last_snapshot_at ? new Date(c.last_snapshot_at).toLocaleTimeString() : 'n/a'}
+                  </p>
+                )}
+                {cli && (t.colab_cu_pending_est ?? 0) > (real as number) && (
+                  <p className="text-[10px] text-zinc-600">Limit also counts {fmt(t.colab_cu_pending_est)} CU estimated for running sessions</p>
+                )}
+              </>
+            );
+          })()}
           <p className="text-[10px] text-zinc-500">Paid Colab compute units the lab may spend per day. Cap rises when boosted or when your monthly units are about to reset.</p>
           <BudgetBar label="AI self-started turns today" used={d.today.agent_turns_used} cap={d.today.agent_turns_cap} base={d.settings.auto_agent_turns_per_day} unit="" />
           <p className="text-[10px] text-zinc-500">How many times the AI may start work on its own (without you sending a message) each day.</p>

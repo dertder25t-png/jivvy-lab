@@ -770,7 +770,11 @@ def cmd_colab(a):
 
 
 def _budget_line(t):
-    print(f"colab CU today: {t['colab_cu_used']:g}/{t['colab_cu_cap']:g}   agent turns today: "
+    real = t.get("colab_cu_spent_real")
+    real_s = "n/a" if real is None else f"{real:g}"
+    print(f"colab CU today: real {real_s} (source {t.get('colab_usage_source', '?')}), estimate {t.get('colab_cu_pending_est', 0):g}, "
+          f"gate uses {t['colab_cu_used']:g}/{t['colab_cu_cap']:g}")
+    print(f"agent turns today: "
           f"{t['agent_turns_used']}/{t['agent_turns_cap']:g}   boosts today: {len(t['boosts'])}")
     c = t.get("colab") or {}
     if c.get("balance") is not None:
