@@ -1,0 +1,66 @@
+"""Phase 2: sample k completions per task from the local model, score with reward_verifier, log JSONL + table.
+Usage: python run_baseline.py [--k 4] [--model gemma4] [--temp 0.7] [--out results/baseline.jsonl]"""
+import argparse, json, re, statistics, sys, time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parents[1]))
+from reward_verifier import score  # noqa: E402
+from src.llm import chat, require_up  # noqa: E402
+
+SYSTEM = ("You are an expert TypeScript/React engineer. Strict TypeScript only: never use `any`, `as any`, "
+          "`@ts-ignore` or `@ts-expect-error`. Reply with the full content of every file you change.")
+FENCE = re.compile(r"```[a-zA-Z]*\n(.*?)```", re.S)
+
+
+def build_prompt(tdir: Path, task: dict) -> str:
+    parts = [task["prompt"], "", "Current project files:"]
+    for p in sorted((tdir / "starter").rglob("*")):
+        if p.is_file():
+            rel = p.relative_to(tdir / "starter").as_posix()
+            parts.append(f"\n// FILE: {rel}\n```ts\n{p.read_text()}\n```")
+    return "\n".join(parts)
+
+
+def parse_files(text: str) -> dict[str, str]:
+    out = {}
+    for body in FENCE.findall(text):
+        m = re.match(r"\s*//\s*FILE:\s*(\S+)\s*\n", body)
+        if m:
+            out[m.group(1)] = body[m.end():]
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--k", type=int, default=4); ap.add_argument("--model", default="gemma4")
+    ap.add_argument("--temp", type=float, default=0.7); ap.add_argument("--max-tokens", type=int, default=3000)
+    ap.add_argument("--out", default=str(HERE / "results" / "baseline.jsonl"))
+    a = ap.parse_args()
+    require_up(a.model)
+    out = Path(a.out); out.parent.mkdir(exist_ok=True); out.write_text("")
+    rows = []
+    for tdir in sorted((HERE / "tasks").iterdir()):
+        task = json.loads((tdir / "task.json").read_text()); prompt = build_prompt(tdir, task)
+        for i in range(a.k):
+            t0 = time.time()
+            r = chat(a.model, [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
+                     max_tokens=a.max_tokens, temperature=a.temp, seed=1000 + i)
+            files = parse_files(r["text"])
+            res = score(tdir, files, completion_tokens=r["completion_tokens"], timeout_s=40, tsc_timeout_s=30)
+            row = {"task": task["id"], "sample": i, "reward": res.reward, "tier": res.tier, "tsc_ok": res.tsc_ok,
+                   "escape_hatch": res.escape_hatch, "vitest_ok": res.vitest_ok, "act_warning": res.act_warning,
+                   "timeout": res.timeout, "no_files": not files, "completion_tokens": r["completion_tokens"],
+                   "gen_s": r["seconds"], "total_s": round(time.time() - t0, 2), "files": files, "detail": res.detail[-600:]}
+            rows.append(row); out.open("a").write(json.dumps(row) + "\n")
+            print(f"{task['id']} #{i} reward={res.reward} tier={res.tier} tok={r['completion_tokens']}", flush=True)
+    table(rows, a.k)
+
+
+def table(rows, k):
+    from aggregate import table as t
+    print("\n" + t(rows, k))
+
+
+if __name__ == "__main__":
+    main()

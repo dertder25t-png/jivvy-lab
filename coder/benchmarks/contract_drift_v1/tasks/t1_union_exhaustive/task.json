@@ -1,0 +1,18 @@
+{
+  "id": "t1_union_exhaustive",
+  "title": "Handle a new notification kind",
+  "failure_mode": "union_exhaustiveness",
+  "prompt": "The Notification type in src/types.ts gained a new `reaction` kind. The project no longer type-checks (tsc errors) and the notification list does not work for reactions. Update the code so it type-checks under strict mode and behaves correctly: a reaction is shown as `<by> reacted with <emoji>` and, unlike messages and mentions, does not count toward the unread total. Keep the exhaustive-switch style. Editable files: src/reducer.ts, src/Component.tsx. Return the full contents of every file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`. The tests and mock server are fixed and visible; do not edit them.",
+  "editable": [
+    "src/reducer.ts",
+    "src/Component.tsx"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/Component.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "starter_fails": "both",
+  "starter_fails_why": "tsc: new 'reaction' variant not assignable to never in reducer.ts and Component.tsx; vitest: reaction rendered as an object (React child error)",
+  "target_tokens": 750
+}

@@ -1,0 +1,19 @@
+{
+  "id": "t4_polling_stale",
+  "title": "Polling hook leaks timers and uses stale props",
+  "failure_mode": "stale closure + missing effect cleanup",
+  "starter_fails": "vitest",
+  "starter_fails_why": "setInterval never cleared and effect deps [] capture the first id/enabled: polling continues after unmount/pause and the old id keeps being polled after switching",
+  "prompt": "StatusPanel polls an item's status through the usePolling hook. Symptoms: after switching from item a to item b the panel still shows and polls a; Pause does not stop network requests; requests keep firing after the component unmounts. Make usePolling(id, intervalMs, enabled) behave correctly: poll only while enabled, always for the current id and interval, stop completely on unmount, and never let a stale response overwrite newer state. Editable file: src/usePolling.ts. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/usePolling.ts"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/api.ts",
+    "src/StatusPanel.tsx",
+    "src/StatusPanel.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "target_tokens": 350
+}

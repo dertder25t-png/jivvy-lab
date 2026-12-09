@@ -1,0 +1,19 @@
+{
+  "id": "t3_search_race",
+  "title": "Fix out-of-order search responses",
+  "failure_mode": "async_race_abort",
+  "prompt": "The search box sometimes shows results for an older query: if a slow response for an earlier query arrives after the response for the current query, it overwrites the newer results. Fix it so only the latest query's results are ever shown, a superseded request is cancelled and never surfaces as an error or leaves a stale loading state, while genuine failures still show the `Search failed` alert. Editable files: src/useSearch.ts, src/api.ts. Return the full contents of every file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`. The tests and mock server are fixed and visible; do not edit them.",
+  "editable": [
+    "src/useSearch.ts",
+    "src/api.ts"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/Component.tsx",
+    "src/Component.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "starter_fails": "vitest",
+  "starter_fails_why": "stale response for query 'a' resolves after 'ab' and overwrites results (no AbortController cleanup)",
+  "target_tokens": 500
+}

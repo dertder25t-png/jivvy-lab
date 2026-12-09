@@ -1,0 +1,18 @@
+{
+  "id": "t5_error_retry",
+  "title": "Typed error handling and Retry for 429/500",
+  "failure_mode": "error contract: status-specific messages and retry",
+  "starter_fails": "vitest",
+  "starter_fails_why": "api.ts ignores res.ok/Retry-After and never throws ApiError; ItemList shows a bare 'Failed' with no Retry button and no 429 handling",
+  "prompt": "ItemList loads /api/items. Required behaviour: on HTTP 429 show a message containing 'Rate limited' that includes the Retry-After header value in seconds (e.g. 'Try again in 7 seconds'; a sensible fallback when the header is missing); on any other failure show a generic 'Something went wrong' message; both error views must have a 'Retry' button that reloads the data (showing the new outcome, which may be another error or the list). On success render the item names. fetchItems must throw the ApiError class from src/types.ts carrying the status and parsed Retry-After. Editable files: src/api.ts, src/ItemList.tsx. Tests and mocks are fixed and visible; do not change them. Output the full contents of each file you change, each in its own fenced code block whose first line is `// FILE: src/<path>`.",
+  "editable": [
+    "src/api.ts",
+    "src/ItemList.tsx"
+  ],
+  "fixed": [
+    "src/types.ts",
+    "src/ItemList.test.tsx",
+    "src/mocks/server.ts"
+  ],
+  "target_tokens": 700
+}
