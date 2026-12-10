@@ -35,3 +35,14 @@ def test_compacted_summary_findings_survive_history_block():
         block = _build_chat_history_block(sid)
     assert "chose Gemma 4 12B as teacher" in block
     assert "QLoRA run needs a memory cap" in block
+
+
+def test_log_tail_reads_only_the_end(tmp_path):
+    from backend.app.services.hardware import read_log_tail
+
+    log = tmp_path / "big.log"
+    log.write_text("".join(f"line {i}\n" for i in range(200_000)))
+    assert read_log_tail(log, 3).splitlines() == ["line 199997", "line 199998", "line 199999"]
+    small = tmp_path / "small.log"
+    small.write_text("a\nb\n")
+    assert read_log_tail(small, 10) == "a\nb"
