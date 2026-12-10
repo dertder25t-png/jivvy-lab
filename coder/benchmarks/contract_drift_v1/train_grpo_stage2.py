@@ -51,7 +51,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--num-generations", type=int, default=4)
     ap.add_argument("--max-completion-length", type=int, default=2560)
     ap.add_argument("--temperature", type=float, default=0.7)
-    ap.add_argument("--scale-rewards", default="group", choices=["group", "batch", "none"])
+    ap.add_argument("--scale-rewards", default="none", choices=["group", "batch", "none"])
     ap.add_argument("--save-steps", type=int, default=12)
     ap.add_argument("--lora-r", type=int, default=16); ap.add_argument("--lora-alpha", type=int, default=32)
     ap.add_argument("--lora-dropout", type=float, default=0.05)
@@ -61,6 +61,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--dry-run", action="store_true", help="no GPU / no weights: data, template, config, reward plumbing")
     ap.add_argument("--allow-download", action="store_true", help="allow HF hub download (first Colab run)")
     ap.add_argument("--no-resume", action="store_true")
+    ap.add_argument("--tiny-cpu-check", action="store_true",
+                    help="1 real GRPO step on CPU with a tiny random Gemma-4-shaped model (tests trainer/reward/callbacks)")
     return ap.parse_args()
 
 
@@ -133,7 +135,8 @@ def build_config(a, out: Path, smoke: bool):
         loss_type="dapo", beta=0.0, mask_truncated_completions=True, scale_rewards=a.scale_rewards,
         num_iterations=1, epsilon=0.2,
         gradient_checkpointing=True, gradient_checkpointing_kwargs={"use_reentrant": False},
-        bf16=not a.dry_run, optim="paged_adamw_8bit", use_cpu=a.dry_run,
+        bf16=not (a.dry_run or a.tiny_cpu_check), use_cpu=a.dry_run or a.tiny_cpu_check,
+        optim="adamw_torch" if a.tiny_cpu_check else "paged_adamw_8bit",
         logging_steps=1, save_strategy="steps", save_steps=a.save_steps, save_total_limit=None,
         report_to="none", seed=a.seed, shuffle_dataset=True, log_completions=False,
     )
@@ -204,7 +207,8 @@ def train(a, rows) -> None:
     from transformers.trainer_utils import get_last_checkpoint
     from trl import GRPOTrainer
 
-    if not torch.cuda.is_available():
+    tiny = a.tiny_cpu_check
+    if not tiny and not torch.cuda.is_available():
         raise SystemExit("error: no GPU visible to torch (use --dry-run to validate without one)")
     smoke = a.smoke_steps > 0
     out = Path(a.output_dir); out.mkdir(parents=True, exist_ok=True)
@@ -214,23 +218,53 @@ def train(a, rows) -> None:
     if smoke:
         data = [max(data, key=lambda d: len(tok(d["prompt"], add_special_tokens=False)["input_ids"]))]
         print("smoke task:", data[0]["task"], flush=True)
-    pf = preflight_rewards([r for r in rows if r["task"] in {d["task"] for d in data}], a.verifier_workers)
-    print("reward preflight:", pf, flush=True)
-    if any(x[1] < 1.0 for x in pf):
+    t_pf = time.time()
+    pf = preflight_rewards(rows, a.verifier_workers)  # all 24, before the model loads
+    bad = [x for x in pf if x[1] < 1.0]
+    print(f"PREFLIGHT {len(pf) - len(bad)}/{len(pf)} reference solutions >=1.0 in {time.time() - t_pf:.0f}s"
+          + (f" FAILING {bad}" if bad else ""), flush=True)
+    if bad:
         raise SystemExit("error: a reference solution does not pass the verifier here (node/npm ci?)")
 
     archs = getattr(AutoConfig.from_pretrained(a.model, local_files_only=not a.allow_download), "architectures", None) or []
     auto_cls = AutoModelForCausalLM if any(x.endswith("ForCausalLM") for x in archs) else AutoModelForImageTextToText
-    model = auto_cls.from_pretrained(
-        a.model, local_files_only=not a.allow_download, device_map={"": 0}, dtype=torch.bfloat16,
-        quantization_config=BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
-                                               bnb_4bit_compute_dtype=torch.bfloat16, bnb_4bit_use_double_quant=True))
+    if tiny:  # random weights, same architecture class + tokenizer, 2 small layers
+        d = AutoConfig.from_pretrained(a.model, local_files_only=True).to_dict()
+        d["text_config"].update(num_hidden_layers=2, hidden_size=64, intermediate_size=128, num_attention_heads=2,
+                                num_key_value_heads=1, head_dim=32, global_head_dim=32,
+                                layer_types=["sliding_attention", "full_attention"],
+                                per_layer_config={"01": {"head_dim": 32, "num_key_value_heads": 1}})
+        cfg = AutoConfig.for_model(**d)
+        model = auto_cls.from_config(cfg, dtype=torch.float32)
+    else:
+        model = auto_cls.from_pretrained(
+            a.model, local_files_only=not a.allow_download, device_map={"": 0}, dtype=torch.bfloat16,
+            quantization_config=BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                                                   bnb_4bit_compute_dtype=torch.bfloat16, bnb_4bit_use_double_quant=True))
     model.enable_input_require_grads()
     peft_cfg = LoraConfig(r=a.lora_r, lora_alpha=a.lora_alpha, lora_dropout=a.lora_dropout, target_modules="all-linear",
                           exclude_modules=NON_TEXT_REGEX, task_type="CAUSAL_LM")
     reward = DenseReward(a.max_completion_length, a.verifier_workers, out / "rollouts.jsonl")
-    torch.cuda.reset_peak_memory_stats()
+    vram = (lambda: 0.0) if tiny else (lambda: round(torch.cuda.max_memory_allocated() / 2**30, 2))
+    if not tiny:
+        torch.cuda.reset_peak_memory_stats()
     log: list[dict] = []
+    timers = {"gen_s": 0.0, "verify_s": 0.0}
+
+    class TimedGRPO(GRPOTrainer):  # wall-time breakdown: generate / verify; backward = step - gen - verify
+        def _generate(self, *args, **kw):
+            t = time.time()
+            try:
+                return super()._generate(*args, **kw)
+            finally:
+                timers["gen_s"] += time.time() - t
+
+        def _calculate_rewards(self, *args, **kw):
+            t = time.time()
+            try:
+                return super()._calculate_rewards(*args, **kw)
+            finally:
+                timers["verify_s"] += time.time() - t
 
     class Metrics(TrainerCallback):
         t0 = None
@@ -248,8 +282,12 @@ def train(a, rows) -> None:
                                         "verify_s_mean")},
                    "clipped_ratio": g("completions/clipped_ratio"), "mean_len": g("completions/mean_length"),
                    "step_s": round(time.time() - self.t0, 1),
-                   "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 2**30, 2)}
-            self.t0 = time.time()
+                   "gen_s": round(timers["gen_s"], 1), "verify_s": round(timers["verify_s"], 1),
+                   "train_s": round(time.time() - self.t0 - timers["gen_s"] - timers["verify_s"], 1),
+                   "peak_vram_gb": vram()}
+            self.t0 = time.time(); timers.update(gen_s=0.0, verify_s=0.0)
+            if any(v != v for v in (row["loss"], row["grad_norm"] or 0.0)):  # NaN
+                print("NAN_DETECTED", flush=True)
             log.append(row); print("METRIC", json.dumps(row), flush=True)
             with (out / "metrics.jsonl").open("a") as f:
                 f.write(json.dumps(row) + "\n")
@@ -260,7 +298,7 @@ def train(a, rows) -> None:
             model.save_pretrained(d); tok.save_pretrained(d)
             print(f"saved adapter -> {d}", flush=True)
 
-    trainer = GRPOTrainer(model=model, reward_funcs=[reward], args=build_config(a, out, smoke),
+    trainer = TimedGRPO(model=model, reward_funcs=[reward], args=build_config(a, out, smoke),
                           train_dataset=Dataset.from_list(data), processing_class=tok, peft_config=peft_cfg,
                           callbacks=[Metrics(), AdapterDirs()])
     trainer.model.print_trainable_parameters()
@@ -269,9 +307,10 @@ def train(a, rows) -> None:
     t0 = time.time()
     trainer.train(resume_from_checkpoint=last)
     summ = {"wall_s": round(time.time() - t0, 1), "steps": len(log),
+            **{f"{k}_mean": round(statistics.mean(r[k] for r in log), 1) for k in ("gen_s", "verify_s", "train_s") if log},
             "step_s_mean": round(statistics.mean(r["step_s"] for r in log), 1) if log else None,
-            "peak_alloc_gb": round(torch.cuda.max_memory_allocated() / 2**30, 2),
-            "peak_reserved_gb": round(torch.cuda.max_memory_reserved() / 2**30, 2), "log": log}
+            "peak_alloc_gb": vram(),
+            "peak_reserved_gb": 0.0 if tiny else round(torch.cuda.max_memory_reserved() / 2**30, 2), "log": log}
     (out / "train_metrics.json").write_text(json.dumps(summ, indent=1))
     print("METRICS_JSON:", json.dumps({k: v for k, v in summ.items() if k != "log"}), flush=True)
 
