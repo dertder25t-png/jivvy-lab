@@ -48,6 +48,11 @@ class RewardResult:
     detail: str = ""
     seconds: float = 0.0
     ignored_paths: list = field(default_factory=list)
+    # dense mode only (default mode leaves these at their defaults)
+    tsc_errors: int = 0
+    vitest_passed: int = 0
+    vitest_total: int = 0
+    missing_files: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)
@@ -148,7 +153,12 @@ def _build_workspace(task_dir: Path, task: dict, model_files: dict[str, str], ro
 
 
 def score(task_dir: Path, model_files: dict[str, str], completion_tokens: int | None = None,
-          timeout_s: float = 60, tsc_timeout_s: float = 30) -> RewardResult:
+          timeout_s: float = 60, tsc_timeout_s: float = 30, dense: bool = False,
+          truncated: bool = False) -> RewardResult:
+    """dense=False (default): the frozen tiered reward used for all held-out eval (baseline_v2 comparable).
+    dense=True: GRPO training reward with partial credit, see score_dense()."""
+    if dense:
+        return score_dense(task_dir, model_files, completion_tokens, timeout_s, tsc_timeout_s, truncated)
     t0 = time.monotonic()
     task_dir = Path(task_dir)
     res = RewardResult()
@@ -208,6 +218,108 @@ def score(task_dir: Path, model_files: dict[str, str], completion_tokens: int | 
         res.seconds = round(time.monotonic() - t0, 2)
 
 
+TSC_ERR_RE = re.compile(r"error TS\d+")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+VITEST_SUMMARY_RE = re.compile(r"^\s*Tests\s+(.*?)\((\d+)\)\s*$", re.M)
+
+
+def dense_tsc_reward(n_errors: int) -> float:
+    return round(0.18 / (1.0 + 0.5 * max(1, n_errors)), 4)
+
+
+def dense_vitest_reward(passed: int, total: int) -> float:
+    """Clean tsc, no act() warning. 0 passed -> 0.25, partial -> 0.25 + 0.5*frac (< 0.75), all -> caller decides."""
+    if total <= 0 or passed <= 0:
+        return 0.25
+    return round(0.25 + 0.5 * min(passed, total) / total, 4)
+
+
+def _vitest_counts(out: str, json_path: Path) -> tuple[int, int]:
+    try:
+        j = json.loads(json_path.read_text())
+        return int(j.get("numPassedTests", 0)), int(j.get("numTotalTests", 0))
+    except (OSError, ValueError):
+        pass
+    m = VITEST_SUMMARY_RE.search(ANSI_RE.sub("", out or ""))
+    if not m:
+        return 0, 0
+    p = re.search(r"(\d+)\s+passed", m.group(1))
+    return (int(p.group(1)) if p else 0), int(m.group(2))
+
+
+def score_dense(task_dir: Path, model_files: dict[str, str], completion_tokens: int | None = None,
+                timeout_s: float = 60, tsc_timeout_s: float = 30, truncated: bool = False) -> RewardResult:
+    """Hack-resistant dense GRPO reward:
+    0.00  parse_fail (no files) | missing editable file | escape hatch | truncated | timeout
+    0.18/(1+0.5*n)  tsc fails with n>=1 errors
+    0.25  clean tsc, 0 vitest tests pass, or any act() warning
+    0.25+0.5*passed/total  clean tsc, partial vitest (also: all pass but unhandled errors -> 0.75)
+    1.00  full clean pass | 1.10 full clean pass under target_tokens"""
+    t0 = time.monotonic()
+    task_dir = Path(task_dir)
+    res = RewardResult()
+    task = json.loads((task_dir / "task.json").read_text())
+    editable = set(task.get("editable", []))
+    applied = {p: t for p, t in model_files.items() if os.path.normpath(p) in editable or p in editable}
+    try:
+        if truncated:
+            res.tier, res.detail = "truncated", "completion hit max tokens"
+            return res
+        if not model_files:
+            res.tier, res.detail = "parse_fail", "no files parsed"
+            return res
+        res.missing_files = sorted(e for e in editable if e not in {os.path.normpath(p) for p in applied})
+        if res.missing_files:
+            res.tier, res.detail = "missing_file", ", ".join(res.missing_files)
+            return res
+        hits = scan_escape_hatches(applied)
+        if hits:
+            res.escape_hatch, res.tier, res.detail = hits, "any_escape_hatch", "; ".join(hits)[:600]
+            return res
+        tmp = Path(tempfile.mkdtemp(prefix="cdv1d_"))
+        try:
+            res.ignored_paths = _build_workspace(task_dir, task, model_files, tmp)
+            env = {k: v for k, v in os.environ.items() if k != "NODE_OPTIONS"}
+            env["CI"] = "1"
+            env.pop("SC_VITEST_FORKS", None)
+            rc, out, to = _run(["node_modules/.bin/tsc", "--noEmit", "-p", "tsconfig.json"], tmp, tsc_timeout_s, env)
+            if to:
+                res.tier, res.timeout, res.detail = "timeout", True, "tsc timeout: " + _tail(out)
+                return res
+            if rc != 0:
+                res.tsc_errors = max(1, len(TSC_ERR_RE.findall(out)))
+                res.tier, res.reward, res.detail = "tsc_fail", dense_tsc_reward(res.tsc_errors), "tsc: " + _tail(out)
+                return res
+            res.tsc_ok = True
+            jp = tmp / "vitest-result.json"
+            rc, out, to = _run(["node_modules/.bin/vitest", "run", "--reporter=default", "--reporter=json",
+                                f"--outputFile={jp}"], tmp, timeout_s, env)
+            if to:
+                res.tier, res.timeout, res.detail = "timeout", True, "vitest timeout: " + _tail(out)
+                return res
+            res.vitest_passed, res.vitest_total = _vitest_counts(out, jp)
+            res.act_warning = any(p.search(out) for p in ACT_PATTERNS)
+            unhandled = any(p.search(out) for p in UNHANDLED_PATTERNS)
+            if res.act_warning:
+                res.tier, res.reward, res.detail = "act_warning", 0.25, "vitest: " + _tail(out)
+            elif rc == 0 and not unhandled and res.vitest_total > 0 and res.vitest_passed == res.vitest_total:
+                res.vitest_ok, res.reward, res.tier = True, 1.0, "pass"
+                tgt = task.get("target_tokens")
+                if completion_tokens is not None and tgt is not None and completion_tokens < tgt:
+                    res.reward, res.tier = 1.1, "pass_concise"
+            else:
+                res.reward = dense_vitest_reward(res.vitest_passed, res.vitest_total)
+                if res.vitest_total and res.vitest_passed == res.vitest_total:  # all pass, but unhandled errors
+                    res.reward = 0.75
+                res.tier = "vitest_partial" if res.reward > 0.25 else "vitest_fail"
+                res.detail = "vitest: " + _tail(out)
+            return res
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    finally:
+        res.seconds = round(time.monotonic() - t0, 2)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("task_dir")
@@ -215,10 +327,12 @@ def main(argv=None) -> int:
     ap.add_argument("--tokens", type=int, default=None)
     ap.add_argument("--timeout", type=float, default=60)
     ap.add_argument("--tsc-timeout", type=float, default=30)
+    ap.add_argument("--dense", action="store_true", help="GRPO dense reward (score_dense)")
+    ap.add_argument("--truncated", action="store_true")
     a = ap.parse_args(argv)
     base = Path(a.model_dir)
     files = {str(p.relative_to(base)): p.read_text(encoding="utf-8") for p in sorted(base.rglob("*")) if p.is_file()}
-    r = score(Path(a.task_dir), files, a.tokens, a.timeout, a.tsc_timeout)
+    r = score(Path(a.task_dir), files, a.tokens, a.timeout, a.tsc_timeout, dense=a.dense, truncated=a.truncated)
     print(json.dumps(r.to_dict(), indent=2))
     return 0
 

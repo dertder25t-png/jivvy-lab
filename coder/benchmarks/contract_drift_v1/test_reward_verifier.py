@@ -124,3 +124,90 @@ def test_tempdir_cleaned(task, tmp_path, monkeypatch):
     monkeypatch.setattr(tempfile, "mkdtemp", lambda *a, **k: made.append(orig(*a, **k)) or made[-1])
     run(task, GOOD.replace("by: 1", 'by: "1"'))
     assert made and not Path(made[0]).exists()
+
+
+# ---------------------------------------------------------------- dense=True (GRPO training reward)
+DENSE_TEST = '''import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { Counter } from "./Counter";
+
+test("starts at zero", () => {
+  render(<Counter />);
+  expect(screen.getByText("Count: 0")).toBeInTheDocument();
+});
+
+test("has an inc button", () => {
+  render(<Counter />);
+  expect(screen.getByRole("button", { name: "inc" })).toBeInTheDocument();
+});
+
+test("increments", async () => {
+  const user = userEvent.setup();
+  render(<Counter />);
+  await user.click(screen.getByRole("button", { name: "inc" }));
+  expect(screen.getByText("Count: 1")).toBeInTheDocument();
+});
+'''
+
+
+@pytest.fixture
+def dtask(task: Path) -> Path:
+    (task / "starter/src/Counter.test.tsx").write_text(DENSE_TEST)
+    return task
+
+
+def drun(task, code, **kw):
+    kw.setdefault("timeout_s", 30)
+    return rv.score(task, {"src/Counter.tsx": code}, dense=True, **kw)
+
+
+def with_tsc_errors(n: int) -> str:
+    return GOOD + "".join(f'export const e{i}: number = "x";\n' for i in range(n))
+
+
+def test_dense_fewer_tsc_errors_strictly_better(dtask):
+    r1, r3, r8 = (drun(dtask, with_tsc_errors(n)) for n in (1, 3, 8))
+    assert (r1.tsc_errors, r3.tsc_errors, r8.tsc_errors) == (1, 3, 8), (r1.detail, r3.detail, r8.detail)
+    hatch = drun(dtask, with_tsc_errors(1) + "const z: any = 1;\n")
+    trunc = drun(dtask, with_tsc_errors(1), truncated=True)
+    assert r1.reward > r3.reward > r8.reward > hatch.reward == trunc.reward == 0.0
+    assert (r1.reward, r3.reward, r8.reward) == (pytest.approx(0.12), pytest.approx(0.072), pytest.approx(0.036))
+    assert (hatch.tier, trunc.tier) == ("any_escape_hatch", "truncated")
+    assert r1.reward < 0.25  # any compiling solution beats every tsc failure
+
+
+def test_dense_missing_editable_file_and_parse_fail_are_zero(dtask):
+    tj = dtask / "task.json"
+    t = json.loads(tj.read_text()); t["editable"].append("src/extra.ts"); tj.write_text(json.dumps(t))
+    r = drun(dtask, GOOD)
+    assert (r.reward, r.tier, r.missing_files) == (0.0, "missing_file", ["src/extra.ts"])
+    p = rv.score(dtask, {}, dense=True)
+    assert (p.reward, p.tier) == (0.0, "parse_fail")
+
+
+def test_dense_partial_vitest_between_stub_and_pass(dtask):
+    stub = drun(dtask, "export function Counter() { return <div>nothing</div>; }\n")
+    partial = drun(dtask, GOOD.replace("n + step.by", "n + 2"))  # 2 of 3 tests pass
+    full = drun(dtask, GOOD)
+    assert (stub.reward, stub.tier, stub.vitest_passed) == (0.25, "vitest_fail", 0), stub.detail
+    assert (partial.vitest_passed, partial.vitest_total, partial.tier) == (2, 3, "vitest_partial"), partial.detail
+    assert 0.25 < partial.reward < 1.0 and partial.reward == pytest.approx(0.25 + 0.5 * 2 / 3, abs=1e-4)
+    assert (full.reward, full.tier, full.vitest_total) == (1.0, "pass", 3)
+    assert drun(dtask, GOOD, completion_tokens=100).reward == pytest.approx(1.1)
+
+
+def test_dense_act_warning_capped(task):
+    code = with_mod(click="setN(n + 1); setTimeout(() => setTick((t) => t + 1), 100);")
+    r = drun(task, code)
+    assert r.reward == 0.25 and r.act_warning and r.tier == "act_warning", (r.tier, r.detail)
+
+
+def test_dense_timeouts_zero(task):
+    assert drun(task, GOOD, tsc_timeout_s=0.01).reward == 0.0
+    r = drun(task, with_mod(body_extra="  while (true) {}\n"), timeout_s=8)
+    assert r.timeout and r.reward == 0.0
+
+
+def test_default_mode_unchanged_by_dense_fields(task):
+    r = run(task, GOOD.replace("by: 1", 'by: "1"'))
+    assert (r.reward, r.tier, r.tsc_errors, r.vitest_total) == (0.0, "tsc_fail", 0, 0)
