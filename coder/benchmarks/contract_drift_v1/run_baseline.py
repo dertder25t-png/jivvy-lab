@@ -7,7 +7,6 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parents[1]))
 from reward_verifier import score  # noqa: E402
 from parsing import parse_files  # noqa: E402
-from src.llm import chat, require_up  # noqa: E402
 
 SYSTEM = ("You are an expert TypeScript/React engineer. Strict TypeScript only: never use `any`, `as any`, "
           "`@ts-ignore` or `@ts-expect-error`. Reply with the full content of every file you change, each in its own "
@@ -31,6 +30,7 @@ def main():
     ap.add_argument("--tasks-dir", default="tasks"); ap.add_argument("--only", default="", help="comma list of task-id prefixes, e.g. t6,t7")
     ap.add_argument("--out", default=str(HERE / "results" / "baseline.jsonl"))
     a = ap.parse_args()
+    from src.llm import chat, require_up  # lazy: lets train_grpo_stage2 import SYSTEM/build_prompt on Colab
     require_up(a.model)
     out = Path(a.out); out.parent.mkdir(exist_ok=True); out.write_text("")
     rows = []
