@@ -12,7 +12,7 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import type { AgentConfig, ChatMessage, TelemetrySnapshot } from '../types';
 import {
@@ -34,10 +34,20 @@ import {
   type AttachmentItem,
   type ChatSessionInfo,
   type LiveEvent,
-  type ModelOption,
   type PermChoice,
   type WorkflowPresetId,
 } from './chat/types';
+import {
+  FALLBACK_CATALOG,
+  PERM_LEVELS,
+  firstModelForAgent,
+  loadPrefs,
+  permValue,
+  resolveSelection,
+  savePrefs,
+  type ModelCatalog,
+  type StoredPrefs,
+} from './chat/modelCatalog';
 import { WorkflowControls } from './chat/WorkflowControls';
 
 interface ChatViewProps {
@@ -56,6 +66,136 @@ const AGENT_BADGE: Record<string, { letter: string; label: string; dot: string; 
   claude: { letter: 'C', label: 'CLAUDE', dot: 'bg-amber-400', text: 'text-amber-400' },
   gemini: { letter: 'G', label: 'GEMINI', dot: 'bg-sky-400', text: 'text-sky-400' },
 };
+
+interface ChatMessageItemProps {
+  m: ChatMessage;
+  busy: boolean;
+  builderAgent: AgentChoice;
+  builderModel: string;
+  onDelegate: (msgId: number) => void;
+  onContinue: (agent: AgentChoice, content: string) => void;
+}
+
+const ChatMessageItem = memo(function ChatMessageItem({
+  m,
+  busy,
+  builderAgent,
+  builderModel,
+  onDelegate,
+  onContinue,
+}: ChatMessageItemProps) {
+  const meta = parseMeta(m.plan_json);
+  const trace = meta.trace || [];
+  const totalTok = (meta.tokens_in || 0) + (meta.tokens_out || 0);
+  const isUser = m.sender === 'user';
+
+  if (isUser) {
+    const isWatcher = m.content.startsWith('[Watcher ·');
+    return (
+      <div className="flex flex-col items-end space-y-1.5">
+        {isWatcher && (
+          <span className="rounded border border-amber-900/50 bg-amber-950/30 px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wider text-amber-400/80">
+            Automatic wake-up
+          </span>
+        )}
+        <div className="max-w-[85%] rounded-2xl rounded-br-sm bg-zinc-800/85 px-4 py-2.5 text-[13px] leading-relaxed text-zinc-100 whitespace-pre-wrap break-words">
+          {m.content}
+        </div>
+        {meta.attachments && meta.attachments.length > 0 && (
+          <div className="flex flex-wrap justify-end gap-1.5">
+            {meta.attachments.map((a, idx) => (
+              <span
+                key={idx}
+                className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[10px] text-zinc-400"
+              >
+                <Paperclip className="h-2.5 w-2.5" />
+                {a.name}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const badge = AGENT_BADGE[m.sender] || {
+    letter: m.sender.slice(0, 1).toUpperCase(),
+    label: m.sender.toUpperCase(),
+    dot: 'bg-zinc-400',
+    text: 'text-zinc-300',
+  };
+
+  return (
+    <div className="group flex items-start gap-3">
+      <div
+        className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-zinc-800 bg-zinc-900 text-[11px] font-semibold text-zinc-200"
+        title={badge.label}
+      >
+        <span className={badge.text}>{badge.letter}</span>
+      </div>
+
+      <div className="min-w-0 flex-1 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="font-semibold text-zinc-200">{badge.label}</span>
+            {meta.role && <span className="text-zinc-500">{meta.role}</span>}
+            {meta.model && (
+              <span className="rounded bg-zinc-900 border border-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                {meta.model}
+              </span>
+            )}
+            {meta.duration_ms ? (
+              <span className="font-mono text-[10px] text-zinc-500">
+                {(meta.duration_ms / 1000).toFixed(1)}s
+              </span>
+            ) : null}
+            {totalTok > 0 && (
+              <span className="font-mono text-[10px] text-zinc-500">
+                {totalTok.toLocaleString()} tok
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 opacity-80 group-hover:opacity-100 transition">
+            {(meta.run_status === 'timeout' || meta.run_status === 'error') && !busy && (
+              <button
+                type="button"
+                onClick={() =>
+                  onContinue(
+                    (m.sender === 'claude' || m.sender === 'gemini' ? m.sender : 'agy') as AgentChoice,
+                    m.content
+                  )
+                }
+                className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-300 hover:bg-amber-500/20"
+              >
+                Continue
+              </button>
+            )}
+            <CopyButton text={m.content} />
+          </div>
+        </div>
+
+        <HandoffCard msg={m} meta={meta} />
+
+        {trace.length > 0 && (
+          <ToolTraceCollapsible trace={trace} defaultOpen={false} labelPrefix="Tool & Step Trace" />
+        )}
+
+        <MarkdownRenderer content={m.content} />
+
+        <BenchmarkCard content={m.content} />
+        <FileChangesCard trace={trace} content={m.content} />
+        <PlanApprovalCard
+          msg={m}
+          meta={meta}
+          busy={busy}
+          builderAgent={builderAgent}
+          builderModel={builderModel}
+          onDelegate={onDelegate}
+        />
+      </div>
+    </div>
+  );
+});
 
 const MENTION_AGENTS: Array<{ id: AgentChoice; label: string; desc: string }> = [
   { id: 'agy', label: '@agy', desc: 'Antigravity researcher & planner' },
@@ -101,30 +241,6 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
       return 'chat';
     }
   });
-  const [agent, setAgent] = useState<AgentChoice>(() => {
-    try {
-      const saved = localStorage.getItem('jivvy.chat.agent');
-      return saved === 'agy' || saved === 'claude' || saved === 'gemini' ? saved : 'agy';
-    } catch {
-      return 'agy';
-    }
-  });
-  const [builderAgent, setBuilderAgent] = useState<AgentChoice>(() => {
-    try {
-      const saved = localStorage.getItem('jivvy.chat.builderAgent');
-      return saved === 'agy' || saved === 'claude' || saved === 'gemini' ? saved : 'claude';
-    } catch {
-      return 'claude';
-    }
-  });
-  const [permissionMode, setPermissionMode] = useState<PermChoice>(() => {
-    try {
-      const saved = localStorage.getItem('jivvy.chat.permissionMode');
-      return saved === 'auto' || saved === 'acceptEdits' || saved === 'plan' ? saved : 'auto';
-    } catch {
-      return 'auto';
-    }
-  });
   const [includeContext, setIncludeContext] = useState(true);
   const [includeHistory, setIncludeHistory] = useState(true);
   const [auditMode, setAuditMode] = useState<'smart' | 'always' | 'skip'>(() => {
@@ -135,34 +251,33 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
       return 'smart';
     }
   });
-  const [builderEffort, setBuilderEffort] = useState<'' | 'low' | 'medium' | 'high'>(() => {
-    try {
-      const s = localStorage.getItem('jivvy.chat.builderEffort');
-      return s === 'low' || s === 'medium' || s === 'high' ? s : '';
-    } catch {
-      return '';
-    }
-  });
-
   const [agentConfigs, setAgentConfigs] = useState<AgentConfig[]>([]);
-  const [modelOptions, setModelOptions] = useState<Record<string, ModelOption[]>>({});
+  const [catalog, setCatalog] = useState<ModelCatalog>(FALLBACK_CATALOG);
   const [refreshingModels, setRefreshingModels] = useState(false);
-  const [agentModels, setAgentModels] = useState<Record<AgentChoice, string>>(() => {
-    const defaults: Record<AgentChoice, string> = {
-      agy: '',
-      claude: 'sonnet',
-      gemini: 'gemini-2.5-pro',
-    };
-    try {
-      const saved = localStorage.getItem('jivvy.chat.agentModels');
-      if (saved) {
-        return { ...defaults, ...JSON.parse(saved) };
-      }
-    } catch {
-      // ignore
-    }
-    return defaults;
-  });
+  const [prefs, setPrefs] = useState<StoredPrefs>(() => loadPrefs(sessionId));
+  const loadedPrefsFor = useRef(sessionId);
+  const primary = resolveSelection(catalog, prefs.model);
+  const builderRes = resolveSelection(catalog, prefs.builder);
+  const agent: AgentChoice = primary.agent;
+  const builderAgent: AgentChoice = builderRes.agent;
+  const permissionMode = permValue(catalog, agent, prefs.perm);
+  const builderEffort = builderRes.effort;
+
+  function updatePrefs(patch: Partial<StoredPrefs>) {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      savePrefs(sessionId, next);
+      return next;
+    });
+  }
+  function setAgent(target: AgentChoice) {
+    const m = firstModelForAgent(catalog, target);
+    if (m) updatePrefs({ model: { key: m.key, effort: m.default_effort } });
+  }
+  function modelForAgent(target: AgentChoice): string {
+    if (target === agent) return primary.model;
+    return firstModelForAgent(catalog, target)?.model || '';
+  }
 
   // Live streaming & independent job state
   const [activeJobs, setActiveJobs] = useState<ActiveChatJob[]>([]);
@@ -175,12 +290,27 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
   const [liveStalled, setLiveStalled] = useState(false);
   const [steerBusy, setSteerBusy] = useState(false);
   const [error, setError] = useState('');
+  const [visibleCount, setVisibleCount] = useState(200);
+  const [contextBudget, setContextBudget] = useState<{
+    estimated_tokens: number;
+    token_limit: number;
+    pct_used: number;
+  } | null>(null);
+  const [compacting, setCompacting] = useState(false);
 
   // @mention autocomplete
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
+  const reconnectRef = useRef<{ attempts: number; timer: ReturnType<typeof setTimeout> | null }>({
+    attempts: 0,
+    timer: null,
+  });
+  const sessionRef = useRef(sessionId);
+  sessionRef.current = sessionId;
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -195,34 +325,58 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
       localStorage.setItem('jivvy.chat.leftOpen', String(leftOpen));
       localStorage.setItem('jivvy.chat.rightOpen', String(rightOpen));
       localStorage.setItem('jivvy.chat.workflow', workflow);
-      localStorage.setItem('jivvy.chat.agent', agent);
-      localStorage.setItem('jivvy.chat.builderAgent', builderAgent);
-      localStorage.setItem('jivvy.chat.permissionMode', permissionMode);
-      localStorage.setItem('jivvy.chat.agentModels', JSON.stringify(agentModels));
       localStorage.setItem('jivvy.chat.auditMode', auditMode);
-      localStorage.setItem('jivvy.chat.builderEffort', builderEffort);
     } catch {
       // ignore storage errors
     }
-  }, [sessionId, leftOpen, rightOpen, workflow, agent, builderAgent, permissionMode, agentModels, auditMode, builderEffort]);
+  }, [sessionId, leftOpen, rightOpen, workflow, auditMode]);
+
+  useEffect(() => {
+    if (loadedPrefsFor.current === sessionId) return;
+    loadedPrefsFor.current = sessionId;
+    setPrefs(loadPrefs(sessionId));
+  }, [sessionId]);
 
   function applyWorkflowPreset(presetId: WorkflowPresetId) {
     const cfg = WORKFLOW_PRESETS.find((p) => p.id === presetId);
     if (!cfg) return;
     setWorkflow(presetId);
-    setAgent(cfg.defaultAgent);
-    setBuilderAgent(cfg.defaultBuilder);
-    setPermissionMode(cfg.defaultPerm);
   }
 
   const loadSession = useCallback(async (targetSession: string) => {
-    const [msgs, sessList] = await Promise.all([
+    const [msgs, sessList, budget] = await Promise.all([
       api<ChatMessage[]>(`/api/chat?session_id=${encodeURIComponent(targetSession)}`),
       api<ChatSessionInfo[]>('/api/chat/sessions').catch(() => []),
+      api<{ estimated_tokens: number; token_limit: number; pct_used: number }>(
+        `/api/chat/context-budget?session_id=${encodeURIComponent(targetSession)}`
+      ).catch(() => null),
     ]);
     setMessages(msgs);
     setSessions(sessList);
+    setVisibleCount(200);
+    if (budget) setContextBudget(budget);
   }, []);
+
+  const compactSession = useCallback(async () => {
+    setCompacting(true);
+    setError('');
+    try {
+      await api('/api/chat/compact', {
+        method: 'POST',
+        body: JSON.stringify({ session_id: sessionId, token_limit: 16000, force: true }),
+      });
+      await loadSession(sessionId);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setCompacting(false);
+    }
+  }, [sessionId, loadSession]);
+
+  const visibleMessages = useMemo(
+    () => (messages.length > visibleCount ? messages.slice(-visibleCount) : messages),
+    [messages, visibleCount]
+  );
 
   const refreshActiveJobs = useCallback(async () => {
     const jobs = await api<ActiveChatJob[]>('/api/chat/jobs/active').catch(() => []);
@@ -230,35 +384,20 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
     return jobs;
   }, []);
 
-  // Load model presets and configured defaults once
+  // Load the model catalog and agent configs once
   useEffect(() => {
-    Promise.all([
-      api<Record<string, ModelOption[]>>('/api/agents/models').catch(() => ({})),
-      api<{ configs: AgentConfig[] }>('/api/agents').catch(() => ({ configs: [] })),
-    ]).then(([models, agentsData]) => {
-      setModelOptions(models);
-      if (agentsData.configs?.length) {
-        setAgentConfigs(agentsData.configs);
-        setAgentModels((prev) => {
-          const next = { ...prev };
-          for (const c of agentsData.configs) {
-            if (c.agent === 'agy' || c.agent === 'claude' || c.agent === 'gemini') {
-              if (!next[c.agent] && c.model_name) {
-                next[c.agent] = c.model_name;
-              }
-            }
-          }
-          return next;
-        });
-      }
-    });
+    api<ModelCatalog>('/api/agents/catalog')
+      .then((c) => c?.models?.length && setCatalog(c))
+      .catch(() => {});
+    api<{ configs: AgentConfig[] }>('/api/agents')
+      .then((d) => d.configs?.length && setAgentConfigs(d.configs))
+      .catch(() => {});
   }, []);
 
   async function refreshModels() {
     setRefreshingModels(true);
     try {
-      const models = await api<Record<string, ModelOption[]>>('/api/agents/models?refresh=true');
-      setModelOptions(models);
+      setCatalog(await api<ModelCatalog>('/api/agents/catalog?refresh=true'));
     } catch (err) {
       setError(String(err));
     } finally {
@@ -267,13 +406,20 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
   }
 
   const attachStream = useCallback(
-    (jobId: string, targetSession: string) => {
+    (jobId: string, targetSession: string, isReconnect = false): void => {
       eventSourceRef.current?.close();
       setActiveJobId(jobId);
-      setLiveEvents([]);
-      setLivePreview('');
-      setLivePhase('Connecting...');
-      setElapsedS(0);
+      if (!isReconnect) {
+        reconnectRef.current.attempts = 0;
+        setLiveEvents([]);
+        setLivePreview('');
+        setElapsedS(0);
+      } else {
+        // The server replays events on reconnect; reset to avoid duplicated text.
+        setLiveEvents([]);
+        setLivePreview('');
+      }
+      setLivePhase(isReconnect ? 'Reconnected, catching up...' : 'Connecting...');
       setLiveIdleS(0);
       setLiveStalled(false);
 
@@ -281,6 +427,7 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
       eventSourceRef.current = es;
 
       es.onmessage = (ev) => {
+        reconnectRef.current.attempts = 0;
         try {
           const parsed = JSON.parse(ev.data) as LiveEvent;
           if (parsed.type === 'heartbeat') {
@@ -337,10 +484,39 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
 
       es.onerror = () => {
         es.close();
-        eventSourceRef.current = null;
-        setActiveJobId(null);
-        loadSession(targetSession).catch(() => {});
-        refreshActiveJobs().catch(() => {});
+        if (eventSourceRef.current === es) eventSourceRef.current = null;
+        if (reconnectRef.current.timer) clearTimeout(reconnectRef.current.timer);
+        const attempt = reconnectRef.current.attempts + 1;
+        reconnectRef.current.attempts = attempt;
+        setLivePhase(attempt <= 6 ? `Connection lost, reconnecting (${attempt}/6)...` : 'Connection lost');
+        const give_up = () => {
+          setActiveJobId(null);
+          setLivePhase('');
+          setError('Lost connection to the live stream. Reloaded the saved conversation.');
+          loadSession(targetSession).catch(() => {});
+          refreshActiveJobs().catch(() => {});
+        };
+        if (attempt > 6) {
+          give_up();
+          return;
+        }
+        reconnectRef.current.timer = setTimeout(async () => {
+          if (sessionRef.current !== targetSession) return;
+          const jobs = await api<ActiveChatJob[]>('/api/chat/jobs/active').catch(() => null);
+          if (sessionRef.current !== targetSession) return;
+          if (jobs && !jobs.some((j) => j.job_id === jobId)) {
+            // Job finished while we were disconnected.
+            reconnectRef.current.attempts = 0;
+            setActiveJobId(null);
+            setLivePhase('');
+            setLivePreview('');
+            loadSession(targetSession).catch(() => {});
+            api<ChatSessionInfo[]>('/api/chat/sessions').then(setSessions).catch(() => {});
+            refreshActiveJobs().catch(() => {});
+            return;
+          }
+          attachStream(jobId, targetSession, true);
+        }, Math.min(1000 * 2 ** (attempt - 1), 10000));
       };
     },
     [loadSession, refreshActiveJobs]
@@ -350,13 +526,20 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
   useEffect(() => {
     eventSourceRef.current?.close();
     eventSourceRef.current = null;
+    if (reconnectRef.current.timer) clearTimeout(reconnectRef.current.timer);
+    reconnectRef.current.attempts = 0;
+    stickToBottomRef.current = true;
+    setError('');
     setActiveJobId(null);
+    setLiveStalled(false);
+    setLiveIdleS(0);
     setLiveEvents([]);
     setLivePreview('');
     setLivePhase('');
 
     loadSession(sessionId).catch((e) => setError(String(e)));
     refreshActiveJobs().then((jobs) => {
+      if (sessionRef.current !== sessionId) return;
       const match = jobs.find((j) => j.session_id === sessionId);
       if (match) {
         attachStream(match.job_id, sessionId);
@@ -365,8 +548,28 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
 
     return () => {
       eventSourceRef.current?.close();
+      if (reconnectRef.current.timer) clearTimeout(reconnectRef.current.timer);
     };
   }, [sessionId, loadSession, refreshActiveJobs, attachStream]);
+
+  // Idle poll: pick up jobs started server-side (watcher / experiment-finished wake-ups) in this session.
+  const activeJobRef = useRef<string | null>(null);
+  activeJobRef.current = activeJobId;
+  useEffect(() => {
+    if (busy) return;
+    const id = setInterval(async () => {
+      if (activeJobRef.current || document.hidden) return;
+      const jobs = await api<ActiveChatJob[]>('/api/chat/jobs/active').catch(() => null);
+      if (!jobs || activeJobRef.current || sessionRef.current !== sessionId) return;
+      const match = jobs.find((j) => j.session_id === sessionId);
+      if (match) {
+        setActiveJobs(jobs);
+        await loadSession(sessionId).catch(() => {});
+        if (!activeJobRef.current && sessionRef.current === sessionId) attachStream(match.job_id, sessionId);
+      }
+    }, 5000);
+    return () => clearInterval(id);
+  }, [busy, sessionId, loadSession, attachStream]);
 
   useEffect(() => {
     if (!busy) return;
@@ -378,7 +581,9 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
   }, [busy]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    if (stickToBottomRef.current) {
+      bottomRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
+    }
   }, [messages.length, liveEvents.length, livePreview]);
 
   // Deterministic context usage calculation
@@ -440,6 +645,7 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
   async function send(e?: React.FormEvent) {
     e?.preventDefault();
     if (!input.trim() || busy) return;
+    stickToBottomRef.current = true;
     const rawText = input;
 
     // Optional @agent mention routing at start of message
@@ -464,8 +670,8 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
           permission_mode: permissionMode,
           include_context: includeContext,
           include_history: includeHistory,
-          model: agentModels[targetAgent] || '',
-          builder_model: agentModels[builderAgent] || '',
+          model: modelForAgent(targetAgent),
+          builder_model: builderRes.model,
           workflow_preset: workflow,
           attachments: sentAttachments.map((a) => ({ name: a.name, content: a.content })),
         }),
@@ -487,8 +693,8 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
       const res = await api<{ job_id: string }>(`/api/chat/delegate-async/${msgId}`, {
         method: 'POST',
         body: JSON.stringify({
-          builder_model: agentModels[builderAgent] || undefined,
-          planner_model: agentModels[agent] || undefined,
+          builder_model: builderRes.model || undefined,
+          planner_model: primary.model || undefined,
           audit_mode: auditMode,
           effort: builderEffort || undefined,
         }),
@@ -515,8 +721,8 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
           permission_mode: permissionMode,
           include_context: includeContext,
           include_history: true,
-          model: agentModels[targetAgent] || null,
-          builder_model: agentModels[builderAgent] || null,
+          model: modelForAgent(targetAgent) || null,
+          builder_model: builderRes.model || null,
           workflow_preset: workflow,
         }),
       });
@@ -567,7 +773,7 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
   function askClaudeAboutAlert(alert: { id: number; severity: string; event_type: string; message: string }) {
     setWorkflow('chat');
     setAgent('claude');
-    setPermissionMode('auto');
+    updatePrefs({ perm: 'full' });
     setInput(
       `@claude Investigate watchdog alert #${alert.id} ([${alert.severity}] ${alert.event_type}): ${alert.message}. Check telemetry/logs, fix or mitigate if needed, and resolve the alert via POST /api/watchdog/resolve/${alert.id}.`
     );
@@ -665,23 +871,20 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
             <WorkflowControls
               workflow={workflow}
               onSelectWorkflow={applyWorkflowPreset}
-              agent={agent}
-              onChangeAgent={setAgent}
-              builderAgent={builderAgent}
-              onChangeBuilderAgent={setBuilderAgent}
-              permissionMode={permissionMode}
-              onChangePermissionMode={setPermissionMode}
-              agentModels={agentModels}
-              onChangeAgentModel={(target, model) =>
-                setAgentModels((prev) => ({ ...prev, [target]: model }))
-              }
-              modelOptions={modelOptions}
+              catalog={catalog}
+              model={prefs.model}
+              onChangeModel={(sel) => updatePrefs({ model: sel })}
+              perm={prefs.perm}
+              onChangePerm={(perm) => updatePrefs({ perm })}
+              builder={prefs.builder}
+              onChangeBuilder={(sel) => updatePrefs({ builder: sel })}
               auditMode={auditMode}
               onChangeAuditMode={setAuditMode}
-              builderEffort={builderEffort}
-              onChangeBuilderEffort={setBuilderEffort}
               onRefreshModels={refreshModels}
               refreshingModels={refreshingModels}
+              contextBudget={contextBudget}
+              onCompactSession={compactSession}
+              compacting={compacting}
             />
           </div>
 
@@ -763,7 +966,14 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
         )}
 
         {/* Scrollable Conversation Stream */}
-        <div className="flex-1 overflow-y-auto px-3 sm:px-6 py-5">
+        <div
+          ref={scrollRef}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          }}
+          className="flex-1 overflow-y-auto px-3 sm:px-6 py-5"
+        >
           <div className="mx-auto max-w-3xl space-y-6">
             {messages.length === 0 && !busy ? (
               <div className="flex flex-col items-center justify-center py-14 text-center space-y-4">
@@ -777,8 +987,8 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
                   <p className="text-xs text-zinc-500">
                     Preset <strong className="text-zinc-300">{currentPreset.label}</strong> ·{' '}
                     <span className="font-mono text-zinc-300">{agent.toUpperCase()}</span>
-                    {agentModels[agent] ? ` (${agentModels[agent]})` : ''} ·{' '}
-                    <span className="font-mono">{permissionMode}</span>
+                    {` (${primary.entry.label}${primary.effort ? ' ' + primary.effort : ''})`} ·{' '}
+                    <span className="text-zinc-300">{PERM_LEVELS.find((p) => p.id === prefs.perm)?.label}</span>
                   </p>
                 </div>
                 <div className="flex flex-wrap justify-center gap-2 max-w-xl pt-1">
@@ -795,115 +1005,30 @@ export function ChatView({ telemetry = null, wsConnected = false }: ChatViewProp
                 </div>
               </div>
             ) : (
-              messages.map((m) => {
-                const meta = parseMeta(m.plan_json);
-                const trace = meta.trace || [];
-                const totalTok = (meta.tokens_in || 0) + (meta.tokens_out || 0);
-                const isUser = m.sender === 'user';
-
-                if (isUser) {
-                  return (
-                    <div key={m.id} className="flex flex-col items-end space-y-1.5">
-                      <div className="max-w-[85%] rounded-2xl rounded-br-sm bg-zinc-800/85 px-4 py-2.5 text-[13px] leading-relaxed text-zinc-100 whitespace-pre-wrap break-words">
-                        {m.content}
-                      </div>
-                      {meta.attachments && meta.attachments.length > 0 && (
-                        <div className="flex flex-wrap justify-end gap-1.5">
-                          {meta.attachments.map((a, idx) => (
-                            <span
-                              key={idx}
-                              className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[10px] text-zinc-400"
-                            >
-                              <Paperclip className="h-2.5 w-2.5" />
-                              {a.name}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  );
-                }
-
-                const badge = AGENT_BADGE[m.sender] || {
-                  letter: m.sender.slice(0, 1).toUpperCase(),
-                  label: m.sender.toUpperCase(),
-                  dot: 'bg-zinc-400',
-                  text: 'text-zinc-300',
-                };
-
-                return (
-                  <div key={m.id} className="group flex items-start gap-3">
-                    <div
-                      className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-zinc-800 bg-zinc-900 text-[11px] font-semibold text-zinc-200"
-                      title={badge.label}
+              <>
+                {messages.length > visibleMessages.length && (
+                  <div className="flex justify-center pb-2">
+                    <button
+                      type="button"
+                      onClick={() => setVisibleCount((c) => c + 200)}
+                      className="rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
                     >
-                      <span className={badge.text}>{badge.letter}</span>
-                    </div>
-
-                    <div className="min-w-0 flex-1 space-y-2.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                          <span className="font-semibold text-zinc-200">{badge.label}</span>
-                          {meta.role && (
-                            <span className="text-zinc-500">{meta.role}</span>
-                          )}
-                          {meta.model && (
-                            <span className="rounded bg-zinc-900 border border-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-                              {meta.model}
-                            </span>
-                          )}
-                          {meta.duration_ms ? (
-                            <span className="font-mono text-[10px] text-zinc-500">
-                              {(meta.duration_ms / 1000).toFixed(1)}s
-                            </span>
-                          ) : null}
-                          {totalTok > 0 && (
-                            <span className="font-mono text-[10px] text-zinc-500">
-                              {totalTok.toLocaleString()} tok
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-1.5 opacity-80 group-hover:opacity-100 transition">
-                          {(meta.run_status === 'timeout' || meta.run_status === 'error') && !busy && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                continueInterrupted(
-                                  (m.sender === 'claude' || m.sender === 'gemini' ? m.sender : 'agy') as AgentChoice,
-                                  m.content
-                                )
-                              }
-                              className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-300 hover:bg-amber-500/20"
-                            >
-                              Continue
-                            </button>
-                          )}
-                          <CopyButton text={m.content} />
-                        </div>
-                      </div>
-
-                      <HandoffCard msg={m} meta={meta} />
-
-                      {trace.length > 0 && (
-                        <ToolTraceCollapsible trace={trace} defaultOpen={false} labelPrefix="Tool & Step Trace" />
-                      )}
-
-                      <MarkdownRenderer content={m.content} />
-
-                      <BenchmarkCard content={m.content} />
-                      <FileChangesCard trace={trace} content={m.content} />
-                      <PlanApprovalCard
-                        msg={m}
-                        meta={meta}
-                        busy={busy}
-                        builderAgent={builderAgent}
-                        builderModel={agentModels[builderAgent]}
-                        onDelegate={delegate}
-                      />
-                    </div>
+                      Load earlier ({messages.length - visibleMessages.length} hidden)
+                    </button>
                   </div>
-                );
-              })
+                )}
+                {visibleMessages.map((m) => (
+                  <ChatMessageItem
+                    key={m.id}
+                    m={m}
+                    busy={busy}
+                    builderAgent={builderAgent}
+                    builderModel={builderRes.model}
+                    onDelegate={delegate}
+                    onContinue={continueInterrupted}
+                  />
+                ))}
+              </>
             )}
 
             {/* Live Streaming Turn */}

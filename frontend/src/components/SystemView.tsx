@@ -24,6 +24,13 @@ export function SystemView() {
   const [tunnelUrl, setTunnelUrl] = useState('');
   const [tunnelBusy, setTunnelBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
+  const [liveStats, setLiveStats] = useState<{
+    cpuPct: number;
+    ramPct: number;
+    vramPct: number;
+    activeExps: number;
+    sseOk: boolean;
+  } | null>(null);
 
   async function load() {
     const [rm, wd, cf] = await Promise.all([
@@ -44,6 +51,25 @@ export function SystemView() {
 
   useEffect(() => {
     load();
+    const es = new EventSource('/api/telemetry/sse?interval_ms=400');
+    es.addEventListener('telemetry', (ev) => {
+      try {
+        const data = JSON.parse((ev as MessageEvent).data);
+        setLiveStats({
+          cpuPct: Number(data.cpu?.percent_est ?? 0),
+          ramPct: Number(data.ram?.percent ?? 0),
+          vramPct: Number(data.egpu?.vram_percent ?? 0),
+          activeExps: Array.isArray(data.active_experiments) ? data.active_experiments.length : 0,
+          sseOk: true,
+        });
+      } catch {
+        // ignore
+      }
+    });
+    es.onerror = () => {
+      setLiveStats((prev) => (prev ? { ...prev, sseOk: false } : null));
+    };
+    return () => es.close();
   }, []);
 
   async function changeMode(next: string) {
@@ -119,6 +145,21 @@ export function SystemView() {
       {statusMsg && (
         <div className="rounded border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
           {statusMsg}
+        </div>
+      )}
+
+      {liveStats && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-[11px] font-mono text-zinc-300">
+          <span className="flex items-center gap-1.5">
+            <span className={`h-2 w-2 rounded-full ${liveStats.sseOk ? 'bg-emerald-400' : 'bg-amber-400'}`} />
+            SSE Telemetry
+          </span>
+          <div className="flex flex-wrap items-center gap-3 text-zinc-400">
+            <span>CPU {liveStats.cpuPct.toFixed(0)}%</span>
+            <span>RAM {liveStats.ramPct.toFixed(0)}%</span>
+            <span>VRAM {liveStats.vramPct.toFixed(0)}%</span>
+            <span>Active Runs: {liveStats.activeExps}</span>
+          </div>
         </div>
       )}
 

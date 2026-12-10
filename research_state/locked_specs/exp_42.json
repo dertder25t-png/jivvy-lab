@@ -1,0 +1,21 @@
+{
+  "id": 42,
+  "title": "[StreamCoder] P1 Vulkan plain 25-task control (overnight, KV f16)",
+  "script_path": "experiments/streamcoder_runner.py",
+  "args": [
+    "--label",
+    "overnight-p1-vulkan-plain-slice25",
+    "--mode",
+    "plain",
+    "--backend",
+    "vulkan",
+    "--slice",
+    "25"
+  ],
+  "spec": {},
+  "compute_budget_s": 1800,
+  "spec_hash": "70ee3ce6f137a5717eff04f7b72a9509d824a4da7869ce9803ccef6fc6c5d49f",
+  "benchmark_hash": "667bdc5fc03d356c606f7edc46649bc29fbe8ea4042a946a0aa1043cbbdc936d",
+  "approved_by": "claude-for-user",
+  "locked_at": "2026-12-05T05:27:37.119398+00:00"
+}

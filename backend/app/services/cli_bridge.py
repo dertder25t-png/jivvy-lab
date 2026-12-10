@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
 import re
+import signal
 import shutil
 import subprocess
 import threading
@@ -11,8 +13,9 @@ from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
-from ..config import AGENT_ADD_DIRS, CODER_DIR, HIDDEN_EVALS_DIR, RESOURCE_MODES, ROOT_DIR, SHARED_STATE_PATH
+from ..config import AGENT_ADD_DIRS, CHAT_PROMPT_MAX_CHARS, CHAT_SHARED_STATE_MAX_CHARS, CHAT_STALL_TIMEOUT_S, CHAT_TURN_TIMEOUT_S, CODER_DIR, HIDDEN_EVALS_DIR, LOGS_DIR, RESOURCE_MODES, ROOT_DIR, SHARED_STATE_PATH
 from ..db import db_session, utc_now
 
 
@@ -62,12 +65,33 @@ def build_compact_context() -> str:
             "  * Telemetry & eGPU: GET /api/telemetry | POST /api/hardware/egpu-recover\n"
             "  * Experiments: GET/POST /api/experiments | POST /api/experiments/{id}/approve|start|pause|cancel\n"
             "  * Watchers (wake-ups): GET/POST /api/watchers | PATCH/DELETE /api/watchers/{id}\n"
+            f"- Chat turn limits: {CHAT_TURN_TIMEOUT_S // 3600} h per turn, {CHAT_STALL_TIMEOUT_S // 60} min without output. "
+            "You may wait for long runs inside one turn (foreground checks of up to 10 min each); "
+            "watchers use fewer tokens. Restarting the Lab or editing backend/ ends the turn.\n"
             "  * Watchdog alerts: GET /api/watchdog | POST /api/watchdog/check | POST /api/watchdog/resolve/{id}\n"
-            "  * Research memory: GET/POST /api/memory"
+            "  * Research memory: GET/POST /api/memory (?q= search) | POST /api/memory/prune\n"
+            "- PREFERRED TOOL: `python3 backend/labctl.py <cmd>` wraps all of the above (add --json for raw; "
+            "`labctl.py <cmd> -h` for help). Key commands: status | exp list/show/create/approve/start/logs/limits | "
+            "wait exp ID --until done --max 240 | watch add/list/rm | alerts --check/--resolve ID | "
+            "memory search/add/update/prune | telemetry | gpu-recover | git log.\n"
+            "- Experiments you create automatically wake this chat when they finish (no watcher needed). "
+            "Watchers you add are bound to this chat session automatically.\n"
+            "- TIME LIMITS ARE YOUR CALL: set them per experiment when creating it "
+            "(`exp create ... --max-runtime 6h --stall-timeout 45m --limits-reason \"...\"`; 0 = no limit). "
+            "Size them from the expected work and how many runs share the GPU/CPU right now (parallel runs are slower). "
+            "If a run needs more time, extend it: `exp limits ID --max-runtime 10h --reason \"...\"`. "
+            "Watch for 'limit_approaching' alerts.\n"
+            "- MEMORY HYGIENE: `memory search` before `memory add` (same category+title updates in place); keep summaries short; "
+            "archive stale entries. For long jobs register a watcher and end the turn instead of polling for hours."
         )
     ]
     if SHARED_STATE_PATH.exists():
-        parts.append(f"SHARED_STATE:\n{SHARED_STATE_PATH.read_text()[:2500]}")
+        try:
+            with SHARED_STATE_PATH.open("r", encoding="utf-8", errors="replace") as fh:
+                shared_txt = fh.read(max(0, CHAT_SHARED_STATE_MAX_CHARS))
+            parts.append(f"SHARED_STATE:\n{shared_txt}")
+        except OSError:
+            pass
     with db_session() as conn:
         mode_row = conn.execute("SELECT value_json FROM lab_settings WHERE key='resource_mode'").fetchone()
         mode = json.loads(mode_row["value_json"]) if mode_row else "research"
@@ -375,6 +399,16 @@ def get_agent_model_options(force_refresh: bool = False) -> dict[str, list[dict[
     return options
 
 
+def cap_prompt(text: str, max_chars: int | None = None) -> str:
+    """Keep a prompt under the argv limit: keep the head and the (more recent) tail, drop the middle."""
+    limit = CHAT_PROMPT_MAX_CHARS if max_chars is None else max_chars
+    if limit <= 0 or len(text) <= limit:
+        return text
+    head = limit // 4
+    tail = limit - head
+    return f"{text[:head]}\n\n[... {len(text) - limit} characters trimmed to fit the prompt limit ...]\n\n{text[-tail:]}"
+
+
 def _build_cli_command(
     agent: str,
     cli_bin: str,
@@ -386,6 +420,7 @@ def _build_cli_command(
     effort: str | None = None,
 ) -> tuple[list[str], str]:
     """Build the CLI command list and possibly adjusted prompt."""
+    full_prompt = cap_prompt(full_prompt)
     add_dir_args: list[str] = []
     for d in AGENT_ADD_DIRS:
         if d.exists() and d.resolve() != HIDDEN_EVALS_DIR.resolve():
@@ -410,13 +445,23 @@ def _build_cli_command(
             cmd.extend(["--model", model])
         cmd.extend(add_dir_args)
     elif agent == "agy":
-        agy_mode = "accept-edits" if eff_mode == "acceptEdits" else eff_mode
+        # AGY only accepts accept-edits|auto|plan and 'auto' is rejected on some accounts,
+        # so full autonomy = accept-edits + --dangerously-skip-permissions.
+        agy_full = eff_mode in ("auto", "bypassPermissions")
+        if agy_full or eff_mode == "acceptEdits":
+            agy_mode = "accept-edits"
+        elif eff_mode in ("plan", "default", "ask"):
+            agy_mode = "plan"
+        else:
+            agy_mode = eff_mode
         if agy_mode == "plan":
             full_prompt += (
                 "\n\nCONSTRAINT: You are in read-only plan mode where all tools (including ReadFile and Bash) are disabled. "
                 "Do NOT invoke any tools; answer directly using only the SHARED_STATE and RECENT_MEMORY context above."
             )
         cmd = [cli_bin, "-p", full_prompt, "--output-format", out_fmt, "--mode", agy_mode]
+        if agy_full:
+            cmd.append("--dangerously-skip-permissions")
         if conv:
             cmd.extend(["--conversation", conv])
         if model:
@@ -427,6 +472,55 @@ def _build_cli_command(
     else:
         raise ValueError(f"Unsupported agent: {agent}")
     return cmd, full_prompt
+
+
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+_PASSING_TEST_LINE_RE = re.compile(
+    r"^\s*(?:(?:✓|√|✔)\s+.*|\S+::\S+.*\s+PASSED(?:\s+\[\s*\d+%\])?|PASSED\s+\S+::\S+.*|ok\s+\d+\s+-\s+.*|---\s+PASS:\s+.*)$"
+)
+
+
+def strip_ansi_and_progress(text: str) -> str:
+    """Strip ANSI escape codes, carriage-return progress bars, and verbose passing-test lines."""
+    if not text:
+        return ""
+    normalized = _ANSI_RE.sub("", text.replace("\r\n", "\n"))
+    cleaned: list[str] = []
+    for line in normalized.split("\n"):
+        if "\r" in line:
+            line = line.split("\r")[-1]
+        if _PASSING_TEST_LINE_RE.match(line):
+            continue
+        cleaned.append(line)
+    return "\n".join(cleaned)
+
+
+def truncate_subprocess_output(
+    raw_text: str,
+    exit_code: int = 0,
+    log_dir: Path | None = None,
+    prefix: str = "cli_output",
+) -> str:
+    """Clean subprocess output and cap to first 15 + last 25 lines, writing full raw log to disk."""
+    cleaned = strip_ansi_and_progress(raw_text)
+    lines = cleaned.splitlines()
+    if len(lines) <= 40:
+        return cleaned
+
+    target_dir = log_dir or LOGS_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    log_path = target_dir / f"{prefix}_{int(time.time() * 1000)}_{uuid4().hex[:8]}.log"
+    log_path.write_text(raw_text, encoding="utf-8", errors="replace")
+
+    head = lines[:15]
+    tail = lines[-25:]
+    omitted = len(lines) - 40
+    return "\n".join([
+        *head,
+        f"[... {omitted} lines omitted ...]",
+        *tail,
+        f"[exit_code={exit_code} | full_log={log_path}]",
+    ])
 
 
 def _summarize_tool_input(inp: Any) -> str:
@@ -451,7 +545,8 @@ def parse_stream_event(line: str) -> list[dict[str, Any]]:
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
-        return [{"type": "log", "text": raw[:300]}]
+        cleaned_raw = strip_ansi_and_progress(raw).strip()
+        return [{"type": "log", "text": cleaned_raw[:300]}] if cleaned_raw else []
 
     if not isinstance(data, dict):
         return []
@@ -462,6 +557,18 @@ def parse_stream_event(line: str) -> list[dict[str, Any]]:
 
     # Anthropic / Claude stream-json assistant message with content blocks
     if etype == "assistant" and isinstance(data.get("message"), dict):
+        u = data["message"].get("usage")
+        if isinstance(u, dict) and not data.get("parent_tool_use_id"):
+            try:
+                ctx = (
+                    int(u.get("input_tokens") or 0)
+                    + int(u.get("cache_read_input_tokens") or 0)
+                    + int(u.get("cache_creation_input_tokens") or 0)
+                )
+            except (TypeError, ValueError):
+                ctx = 0
+            if ctx:
+                events.append({"type": "usage", "context_tokens": ctx})
         for block in data["message"].get("content", []) or []:
             if not isinstance(block, dict):
                 continue
@@ -501,7 +608,7 @@ def parse_stream_event(line: str) -> list[dict[str, Any]]:
         events.append({
             "type": "tool_result",
             "name": str(data.get("name") or data.get("tool_name") or "tool"),
-            "detail": str(out)[:180],
+            "detail": strip_ansi_and_progress(str(out))[:180],
         })
         return events
 
@@ -524,6 +631,7 @@ def parse_stream_event(line: str) -> list[dict[str, Any]]:
             "cache_read_tokens": cache_read,
             "cache_creation_tokens": cache_create,
             "conversation_id": conv_id,
+            "is_error": bool(data.get("is_error")),
         })
         return events
 
@@ -640,7 +748,11 @@ def invoke_cli_agent(
         )
         raw_out = proc.stdout.strip() or proc.stderr.strip()
         parsed_text, parsed_in, parsed_out, conv_id = _extract_tokens_and_text(raw_out)
-        output_text = parsed_text
+        output_text = (
+            truncate_subprocess_output(parsed_text, exit_code=proc.returncode, prefix=f"{agent}_run")
+            if parsed_text
+            else ""
+        )
         if parsed_in > 0:
             tokens_in = parsed_in
         tokens_out = parsed_out
@@ -674,23 +786,179 @@ def invoke_cli_agent(
     }
 
 
+_CONTEXT_OVERFLOW_RE = re.compile(
+    r"prompt is too long|context[ _-]?(?:length|window|limit)|maximum context|too many tokens|"
+    r"exceeds? the (?:maximum|max|context)|input is too long|request too large|context_length_exceeded",
+    re.I,
+)
+_TRANSIENT_RE = re.compile(
+    r"\b429\b|\b5\d\d\b|rate[ _-]?limit|overloaded|internal server error|api error|bad gateway|"
+    r"service unavailable|gateway time-?out|temporarily unavailable|timed? ?out|econnreset|econnrefused|etimedout|"
+    r"enotfound|eai_again|socket hang up|connection (?:reset|refused|closed|error)|network|fetch failed|"
+    r"unable to connect|stream (?:ended|closed)|premature close",
+    re.I,
+)
+_PERMANENT_RE = re.compile(
+    r"invalid api key|authentication|unauthori[sz]ed|not logged in|please run /login|permission denied|"
+    r"unsupported agent|binary for .* not found|no such file or directory|unknown option|invalid (?:model|argument)",
+    re.I,
+)
+_SESSION_LOST_RE = re.compile(
+    r"no conversation found|conversation not found|session not found|session .*expired|invalid session|"
+    r"could not find (?:conversation|session)",
+    re.I,
+)
+
+
+def classify_failure(res: dict[str, Any]) -> str | None:
+    """Classify a finished CLI run: None (ok/cancelled) or context_overflow | session_lost | stall | timeout | transient | permanent | crash."""
+    status = res.get("status")
+    if status in ("success", "cancelled"):
+        return None
+    text = f"{res.get('error_text') or ''}\n{res.get('output') or ''}"
+    if _CONTEXT_OVERFLOW_RE.search(text):
+        return "context_overflow"
+    if status == "timeout":
+        return "stall" if "stalled" in text.lower() else "timeout"
+    if _SESSION_LOST_RE.search(text):
+        return "session_lost"
+    if _PERMANENT_RE.search(text):
+        return "permanent"
+    if _TRANSIENT_RE.search(text):
+        return "transient"
+    return "crash"
+
+
+def _proc_running(proc: Any) -> bool:
+    poll = getattr(proc, "poll", None)
+    if callable(poll):
+        try:
+            return poll() is None
+        except Exception:
+            return False
+    return getattr(proc, "returncode", 0) is None
+
+
+def _signal_group(proc: Any, sig: int) -> None:
+    pid = getattr(proc, "pid", None)
+    try:
+        if isinstance(pid, int) and pid > 1:
+            os.killpg(pid, sig)  # the CLI is started with start_new_session=True, so pgid == pid
+            return
+    except (ProcessLookupError, PermissionError):
+        return
+    except OSError:
+        pass
+    try:  # no real pid (or killpg failed): fall back to the single process
+        (proc.kill if sig == signal.SIGKILL else proc.terminate)()
+    except Exception:
+        pass
+
+
+# Streaming chat CLIs run in their own process groups and the systemd unit uses KillMode=process
+# (so experiments survive a Lab restart). Track them here so Lab shutdown can stop them instead
+# of leaving an agent running with no job or cancel control in the restarted backend.
+_ACTIVE_CLI_PROCS: set[Any] = set()
+_ACTIVE_CLI_LOCK = threading.Lock()
+
+
+def _track_cli_proc(proc: Any) -> None:
+    with _ACTIVE_CLI_LOCK:
+        _ACTIVE_CLI_PROCS.add(proc)
+
+
+def _untrack_cli_proc(proc: Any) -> None:
+    with _ACTIVE_CLI_LOCK:
+        _ACTIVE_CLI_PROCS.discard(proc)
+
+
+def terminate_all_cli_processes(grace_s: float = 3.0) -> int:
+    """Stop every tracked chat CLI process group (called on Lab shutdown). Returns how many were signalled."""
+    with _ACTIVE_CLI_LOCK:
+        procs = list(_ACTIVE_CLI_PROCS)
+        _ACTIVE_CLI_PROCS.clear()
+    for proc in procs:
+        terminate_process_group(proc, grace_s=grace_s)
+    return len(procs)
+
+
+def terminate_process_group(proc: Any, grace_s: float = 5.0) -> None:
+    """SIGTERM the whole process group (CLI plus any children it spawned), SIGKILL if it lingers, then reap."""
+    if proc is None:
+        return
+    try:
+        if _proc_running(proc):
+            _signal_group(proc, signal.SIGTERM)
+            try:
+                proc.wait(timeout=grace_s)
+            except subprocess.TimeoutExpired:
+                pass
+        # Children can outlive the leader, so always follow up on the group once.
+        _signal_group(proc, signal.SIGKILL)
+        proc.wait(timeout=grace_s)
+    except Exception:
+        pass
+
+
+def build_handoff_summary(session_id: str, partial_text: str = "", reason: str = "context limit") -> str:
+    """Compact seed for a fresh conversation: last user request + recent assistant output tail (live lab state is added by the caller)."""
+    last_user = ""
+    last_agent = ""
+    try:
+        with db_session() as conn:
+            u = conn.execute(
+                "SELECT content FROM chat_messages WHERE session_id = ? AND sender = 'user' ORDER BY id DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            a = conn.execute(
+                "SELECT content FROM chat_messages WHERE session_id = ? AND sender != 'user' ORDER BY id DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+        last_user = (u["content"] if u else "") or ""
+        last_agent = (a["content"] if a else "") or ""
+    except Exception:
+        pass
+    tail = (partial_text or last_agent).strip()[-3000:]
+    parts = [
+        f"CONTEXT_HANDOFF: the previous conversation was rotated automatically ({reason}). "
+        "Treat the notes below as your memory of it, check the lab state, and carry on with the task.",
+        f"LAST_USER_REQUEST:\n{last_user.strip()[:2500] or '(none recorded)'}",
+    ]
+    if tail:
+        parts.append(f"RECENT_ASSISTANT_OUTPUT_TAIL:\n{tail}")
+    return "\n\n".join(parts)
+
+
+def _chat_env(session_id: str | None, agent: str) -> dict[str, str] | None:
+    """Subprocess env that binds labctl calls (watchers, experiments) to this chat session."""
+    if not session_id:
+        return None
+    env = dict(os.environ)
+    env["JIVVY_CHAT_SESSION_ID"] = session_id
+    env["JIVVY_CHAT_AGENT"] = agent
+    return env
+
+
 def invoke_cli_agent_stream(
     agent: str,
     role: str,
     prompt: str,
     include_context: bool = True,
     permission_mode: str | None = None,
-    timeout_s: int = 1800,
+    timeout_s: int | None = None,
     model_override: str | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     cancel_event: threading.Event | None = None,
     conversation_id: str | None = None,
     heartbeat_interval_s: float = 15.0,
     stall_threshold_s: float = 45.0,
-    stall_timeout_s: int = 300,
+    stall_timeout_s: int | None = None,
     effort: str | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """Stream live events from gemini, claude, or agy CLI via Popen with periodic heartbeats."""
+    timeout_s = CHAT_TURN_TIMEOUT_S if timeout_s is None else timeout_s
+    stall_timeout_s = CHAT_STALL_TIMEOUT_S if stall_timeout_s is None else stall_timeout_s
     _sanitize_prompt(prompt)
     cfg = _check_and_reset_budget(agent)
     cli_bin = resolve_cli(agent) or cfg.get("cli_path")
@@ -726,29 +994,58 @@ def invoke_cli_agent_stream(
     text_chunks: list[str] = []
     final_result = ""
     raw_logs: list[str] = []
+    error_texts: list[str] = []
     tokens_in = max(1, len(full_prompt) // 4)
     tokens_out = 0
     cache_read_tokens = 0
     cache_creation_tokens = 0
+    context_tokens = 0
     conv_id = conversation_id or ""
     trace_events: list[dict[str, Any]] = []
+    callback_failed = False
+
+    def _bounded_append(buf: list[str], item: str, cap: int = 300) -> None:
+        if len(buf) < cap:
+            buf.append(item[:2000])
+        elif len(buf) == cap:
+            buf.append("[... further lines dropped ...]")
 
     def emit(evt: dict[str, Any]) -> None:
-        if evt.get("type") in ("tool_use", "tool_result", "thinking", "log", "error", "heartbeat"):
+        nonlocal callback_failed
+        if evt.get("type") in ("tool_use", "tool_result", "thinking", "log", "error") and len(trace_events) < 200:
             trace_events.append(evt)
         if on_event:
-            on_event(evt)
+            try:
+                on_event(evt)
+            except Exception as exc:  # a broken UI/watcher callback must never kill the CLI run
+                if not callback_failed:
+                    callback_failed = True
+                    _bounded_append(raw_logs, f"on_event callback failed: {exc}")
 
     proc: subprocess.Popen[str] | None = None
-    line_queue: queue.Queue[str | None] = queue.Queue()
+    line_queue: queue.Queue[str | None] = queue.Queue(maxsize=4000)
+    stop_reader = threading.Event()
 
     def _reader(pipe: Any) -> None:
         try:
             for ln in pipe:
-                line_queue.put(ln)
+                while not stop_reader.is_set():
+                    try:
+                        line_queue.put(ln, timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
+                if stop_reader.is_set():
+                    break
+        except Exception:
+            pass
         finally:
-            line_queue.put(None)
+            try:
+                line_queue.put(None, timeout=1.0)
+            except queue.Full:
+                pass
 
+    ret_code = 0
     try:
         proc = subprocess.Popen(
             cmd,
@@ -757,7 +1054,11 @@ def invoke_cli_agent_stream(
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
+            errors="replace",
+            env=_chat_env(session_id, agent),
+            start_new_session=True,  # own process group so cancel/timeout can kill the CLI and its children
         )
+        _track_cli_proc(proc)
         assert proc.stdout is not None
         reader_thread = threading.Thread(target=_reader, args=(proc.stdout,), daemon=True)
         reader_thread.start()
@@ -766,18 +1067,19 @@ def invoke_cli_agent_stream(
         eof = False
         while not eof:
             if cancel_event and cancel_event.is_set():
-                proc.terminate()
+                terminate_process_group(proc)
                 status = "cancelled"
                 break
             now = time.monotonic()
             if now - t0 > timeout_s:
-                proc.terminate()
+                terminate_process_group(proc)
                 status = "timeout"
+                _bounded_append(raw_logs, f"Turn exceeded {timeout_s}s limit")
                 break
             if stall_timeout_s > 0 and (now - last_activity_at) > stall_timeout_s:
-                proc.terminate()
+                terminate_process_group(proc)
                 status = "timeout"
-                raw_logs.append(f"Stalled with no output for {stall_timeout_s}s")
+                _bounded_append(raw_logs, f"Stalled with no output for {stall_timeout_s}s")
                 break
             try:
                 line = line_queue.get(timeout=poll_s)
@@ -809,9 +1111,12 @@ def invoke_cli_agent_stream(
             last_activity_at = time.monotonic()
             last_heartbeat_at = last_activity_at
             for evt in parse_stream_event(line):
+                etype = evt.get("type")
+                if etype == "usage":
+                    context_tokens = int(evt.get("context_tokens") or 0)
+                    continue
                 if evt.get("conversation_id") and not conv_id:
                     conv_id = str(evt["conversation_id"])
-                etype = evt.get("type")
                 if etype == "text_delta":
                     text_chunks.append(evt["text"])
                 elif etype == "result":
@@ -827,21 +1132,48 @@ def invoke_cli_agent_stream(
                         cache_creation_tokens = int(evt["cache_creation_tokens"])
                     if evt.get("conversation_id"):
                         conv_id = str(evt["conversation_id"])
+                    if evt.get("is_error"):
+                        status = "error"
+                        _bounded_append(error_texts, str(evt.get("text") or "CLI reported an error"))
                 elif etype == "log":
-                    raw_logs.append(evt["text"])
+                    _bounded_append(raw_logs, evt["text"])
+                elif etype == "error":
+                    _bounded_append(error_texts, str(evt.get("text") or ""))
                 emit(evt)
-        ret = proc.wait(timeout=5)
-        if status == "success" and ret != 0:
-            status = "error"
+        if status != "cancelled" and status != "timeout":
+            ret_code = proc.wait(timeout=5)
+            if status == "success" and ret_code != 0:
+                status = "error"
+        else:
+            rc = getattr(proc, "returncode", None)
+            ret_code = rc if isinstance(rc, int) else -1
     except subprocess.TimeoutExpired:
-        if proc:
-            proc.kill()
+        terminate_process_group(proc)
         status = "timeout"
+        _bounded_append(raw_logs, "CLI did not exit after closing its output")
     except Exception as exc:
         status = "error"
-        raw_logs.append(str(exc))
+        _bounded_append(raw_logs, str(exc))
+    finally:
+        stop_reader.set()
+        if proc is not None:
+            _untrack_cli_proc(proc)
+        try:
+            if proc is not None and _proc_running(proc):
+                terminate_process_group(proc)
+            elif proc is not None:
+                _signal_group(proc, signal.SIGKILL)  # reap any stray children of a CLI that already exited
+        except Exception:
+            pass
 
-    output_text = (final_result or "".join(text_chunks) or "\n".join(raw_logs)).strip()
+    if final_result or text_chunks:
+        output_text = (final_result or "".join(text_chunks)).strip()
+    elif raw_logs or error_texts:
+        output_text = truncate_subprocess_output(
+            "\n".join([*error_texts, *raw_logs]), exit_code=ret_code, prefix=f"{agent}_stream"
+        ).strip()
+    else:
+        output_text = ""
     if status == "cancelled":
         output_text = output_text or f"[{agent.upper()} run cancelled by user]"
     elif status == "timeout":
@@ -854,20 +1186,23 @@ def invoke_cli_agent_stream(
         tokens_out = max(1, len(output_text) // 4)
 
     duration_ms = int((time.monotonic() - t0) * 1000)
-    run_id = _record_agent_run(
-        agent,
-        role,
-        prompt,
-        status,
-        tokens_in,
-        tokens_out,
-        duration_ms,
-        output_text,
-        conv_id,
-        model=model or "default",
-        cache_read_tokens=cache_read_tokens,
-        cache_creation_tokens=cache_creation_tokens,
-    )
+    try:
+        run_id = _record_agent_run(
+            agent,
+            role,
+            prompt,
+            status,
+            tokens_in,
+            tokens_out,
+            duration_ms,
+            output_text,
+            conv_id,
+            model=model or "default",
+            cache_read_tokens=cache_read_tokens,
+            cache_creation_tokens=cache_creation_tokens,
+        )
+    except Exception:
+        run_id = 0  # a failed bookkeeping write must not discard a finished turn
 
     return {
         "run_id": run_id,
@@ -880,7 +1215,124 @@ def invoke_cli_agent_stream(
         "tokens_out": tokens_out,
         "cache_read_tokens": cache_read_tokens,
         "cache_creation_tokens": cache_creation_tokens,
+        "context_tokens": context_tokens,
+        "exit_code": ret_code,
+        "error_text": "\n".join([*error_texts, *raw_logs[-20:]])[-2000:],
         "duration_ms": duration_ms,
         "conversation_id": conv_id,
         "trace": trace_events[:60],
     }
+
+
+# ---------------------------------------------------------------------------
+# Friendly model catalog (one entry per selectable model; AGY ids collapsed into families)
+# ---------------------------------------------------------------------------
+AGY_EFFORTS = ["low", "medium", "high", "xhigh"]
+CATALOG_DEFAULT_KEY = "claude:sonnet-5-5"
+
+# Permission mode shown in the UI -> value the CLI actually accepts
+PERMISSION_MODES: dict[str, dict[str, str]] = {
+    "claude": {"ask": "default", "edits": "acceptEdits", "full": "bypassPermissions"},
+    "agy": {"ask": "plan", "edits": "acceptEdits", "full": "bypassPermissions"},
+    "gemini": {"ask": "default", "edits": "acceptEdits", "full": "bypassPermissions"},
+}
+
+_CLAUDE_CATALOG = [
+    ("opus-5-5", "claude-opus-5-5", "Opus 5.5", "Strongest reasoning, slowest", "deep"),
+    ("sonnet-5-5", "claude-sonnet-5-5", "Sonnet 5.5", "Balanced \u2014 recommended default", "balanced"),
+    ("haiku-5-5", "claude-haiku-5-5", "Haiku 5.5", "Fast and cheap for simple tasks", "fast"),
+    ("fable-5-2", "claude-fable-5-2", "Fable 5.2", "Fast frontier model", "fast"),
+]
+_GEMINI_CATALOG = [
+    ("gemini-2.5-pro", "Gemini 2.5 Pro", "Strong reasoning, long context", "deep"),
+    ("gemini-2.5-flash", "Gemini 2.5 Flash", "Fast and cheap", "fast"),
+    ("gemini-2.0-flash", "Gemini 2.0 Flash", "Older fast model", "fast"),
+]
+
+
+def _friendly_family_label(family: str) -> str:
+    """gemini-4-neon -> 'Gemini 4 Neon'; claude-opus-5-5 -> 'Claude Opus 5.5'."""
+    out: list[str] = []
+    for tok in family.split("-"):
+        if tok.isdigit() and out and out[-1].replace(".", "").isdigit():
+            out[-1] = f"{out[-1]}.{tok}"
+        else:
+            out.append(tok if tok.isdigit() else tok.capitalize())
+    return " ".join(out)
+
+
+def _agy_family_entries(models: list[dict[str, str]]) -> list[dict[str, Any]]:
+    families: dict[str, dict[str, str]] = {}
+    order: list[str] = []
+    singles: list[dict[str, str]] = []
+    for m in models:
+        mid = (m.get("id") or "").strip()
+        if not mid:
+            continue
+        head, _, tail = mid.rpartition("-")
+        if head and tail in AGY_EFFORTS:
+            if head not in families:
+                families[head] = {}
+                order.append(head)
+            families[head][tail] = mid
+        else:
+            singles.append(m)
+    entries: list[dict[str, Any]] = []
+    for fam in order:
+        by_eff = families[fam]
+        efforts = [e for e in AGY_EFFORTS if e in by_eff]
+        default_eff = "high" if "high" in by_eff else ("medium" if "medium" in by_eff else efforts[0])
+        entries.append({
+            "key": f"agy:{fam}", "agent": "agy", "model": by_eff[default_eff],
+            "label": _friendly_family_label(fam), "group": "AGY (Antigravity)",
+            "hint": "Pick an effort level; higher is slower and more thorough",
+            "speed": "balanced", "supports_effort": True, "efforts": efforts,
+            "default_effort": default_eff, "effort_models": by_eff,
+        })
+    for m in singles:
+        mid = m["id"].strip()
+        entries.append({
+            "key": f"agy:{mid}", "agent": "agy", "model": mid,
+            "label": _friendly_family_label(mid), "group": "AGY (Antigravity)",
+            "hint": (m.get("label") or "").strip() or "AGY model",
+            "speed": "balanced", "supports_effort": False, "efforts": [],
+            "default_effort": "", "effort_models": {},
+        })
+    return entries
+
+
+def get_model_catalog(force_refresh: bool = False) -> dict[str, Any]:
+    tools = discover_cli_tools()
+    avail = {a: bool(tools.get(a, {}).get("installed")) for a in ("claude", "agy", "gemini")}
+    models: list[dict[str, Any]] = []
+    for slug, mid, label, hint, speed in _CLAUDE_CATALOG:
+        models.append({
+            "key": f"claude:{slug}", "agent": "claude", "model": mid, "label": label,
+            "group": "Claude", "hint": hint, "speed": speed,
+            "supports_effort": False, "efforts": [], "default_effort": "", "effort_models": {},
+        })
+    models.extend(_agy_family_entries(discover_agy_models(force_refresh=force_refresh)))
+    for mid, label, hint, speed in _GEMINI_CATALOG:
+        models.append({
+            "key": f"gemini:{mid}", "agent": "gemini", "model": mid, "label": label,
+            "group": "Gemini CLI", "hint": hint, "speed": speed,
+            "supports_effort": False, "efforts": [], "default_effort": "", "effort_models": {},
+        })
+    for m in models:
+        m["available"] = avail.get(m["agent"], False)
+    return {
+        "models": models,
+        "default_key": CATALOG_DEFAULT_KEY,
+        "permission_modes": PERMISSION_MODES,
+        "efforts": AGY_EFFORTS,
+    }
+
+
+def resolve_catalog_model(key: str, effort: str = "") -> tuple[str, str] | None:
+    """Map (catalog key, effort) back to the exact (agent, model id) the CLI expects."""
+    for m in get_model_catalog()["models"]:
+        if m["key"] == key:
+            if m["supports_effort"]:
+                return m["agent"], m["effort_models"].get(effort) or m["model"]
+            return m["agent"], m["model"]
+    return None

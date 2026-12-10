@@ -928,7 +928,227 @@ def test_builder_context_smart_audit_and_token_stats(monkeypatch) -> None:
         assert "by_agent" in stats.json() and "by_role" in stats.json()
 
 
+def test_cli_output_ansi_stripping_and_truncation(tmp_path: Path, monkeypatch) -> None:
+    # 1. ANSI escape codes, carriage-return progress bars, and verbose passing-test lines
+    raw_sample = (
+        "\x1b[32mStarting tests\x1b[0m\n"
+        "Downloading 10%\rDownloading 50%\rDownloading 100%\n"
+        "tests/test_sample.py::test_one PASSED [ 50%]\n"
+        "  ✓ src/app.test.ts > renders header (4ms)\n"
+        "FAILED tests/test_sample.py::test_two - AssertionError: 1 != 2\n"
+    )
+    cleaned = cli_bridge.strip_ansi_and_progress(raw_sample)
+    assert "\x1b[" not in cleaned
+    assert "Downloading 10%" not in cleaned
+    assert "Downloading 100%" in cleaned
+    assert "test_one PASSED" not in cleaned
+    assert "renders header" not in cleaned
+    assert "FAILED tests/test_sample.py::test_two" in cleaned
+
+    # 2. <= 40 lines is returned without truncation or log file creation
+    short_text = "\n".join(f"line {i}" for i in range(40))
+    short_out = cli_bridge.truncate_subprocess_output(short_text, exit_code=0, log_dir=tmp_path)
+    assert short_out == short_text
+    assert list(tmp_path.glob("*.log")) == []
+
+    # 3. > 40 lines keeps first 15 + [... N lines omitted ...] + last 25 + log path + exit code
+    long_lines = [f"\x1b[31mline {i}\x1b[0m" for i in range(1, 61)]
+    raw_long = "\n".join(long_lines)
+    truncated = cli_bridge.truncate_subprocess_output(raw_long, exit_code=2, log_dir=tmp_path, prefix="unit")
+    out_lines = truncated.splitlines()
+
+    assert out_lines[:15] == [f"line {i}" for i in range(1, 16)]
+    assert out_lines[15] == "[... 20 lines omitted ...]"
+    assert out_lines[16:41] == [f"line {i}" for i in range(36, 61)]
+    assert "exit_code=2" in out_lines[41]
+    assert "full_log=" in out_lines[41]
+
+    log_files = list(tmp_path.glob("unit_*.log"))
+    assert len(log_files) == 1
+    assert str(log_files[0]) in out_lines[41]
+    assert log_files[0].read_text(encoding="utf-8") == raw_long
+
+    # 4. invoke_cli_agent applies pruning and truncation on subprocess output
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 1, stdout=raw_long, stderr="")
+
+    with TestClient(app):
+        with monkeypatch.context() as m:
+            m.setattr(cli_bridge, "resolve_cli", lambda name: "/bin/true")
+            m.setattr(cli_bridge.subprocess, "run", fake_run)
+            m.setattr(cli_bridge, "LOGS_DIR", tmp_path)
+            m.setattr(Path, "exists", lambda self: True)
+            res = cli_bridge.invoke_cli_agent("agy", "tester", "Run check", include_context=False)
+
+    assert res["status"] == "error"
+    assert "[... 20 lines omitted ...]" in res["output"]
+    assert "exit_code=1" in res["output"]
+    assert "\x1b[" not in res["output"]
 
 
+def test_watchdog_loop_and_zero_diff_detection() -> None:
+    from backend.app.services import watchdog
+
+    with TestClient(app):
+        task_id = "loop-test-1"
+        watchdog.clear_task_steps(task_id)
+
+        # First failing command -> no interrupt yet
+        r1 = watchdog.record_task_step(task_id, command="pytest tests/foo.py", tool_name="bash", success=False, diff_size=12)
+        assert r1["interrupt"] is False
+
+        # Different failing command -> no interrupt
+        r2 = watchdog.record_task_step(task_id, command="pytest tests/bar.py", tool_name="bash", success=False, diff_size=5)
+        assert r2["interrupt"] is False
+
+        # Repeating the same failing command twice -> interrupt with forced pivot
+        r3 = watchdog.record_task_step(task_id, command="pytest tests/bar.py", tool_name="bash", success=False, diff_size=5)
+        assert r3["interrupt"] is True
+        assert "SYSTEM_FORCED_PIVOT" in r3["message"]
+        assert "failing assertion" in r3["message"]
+
+        # Zero diff across 2 consecutive turns -> interrupt
+        task_id_2 = "zero-diff-test-2"
+        watchdog.clear_task_steps(task_id_2)
+        z1 = watchdog.record_task_step(task_id_2, command="edit a.py", tool_name="edit", success=True, diff_size=0)
+        assert z1["interrupt"] is False
+        z2 = watchdog.record_task_step(task_id_2, command="edit b.py", tool_name="edit", success=True, diff_size=0)
+        assert z2["interrupt"] is True
+        assert "zero file diff" in z2["reason"]
+        assert "SYSTEM_FORCED_PIVOT" in z2["message"]
 
 
+def test_controller_state_header_and_auto_compaction(tmp_path: Path, monkeypatch) -> None:
+    from backend.app.db import utc_now
+
+    state_file = tmp_path / "state.json"
+    specs_dir = tmp_path / "locked_specs"
+    specs_dir.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(
+        json.dumps({
+            "resource_mode": "research",
+            "recent_experiments": [
+                {"id": 99, "title": "Vulkan KV Cache Quantization", "status": "running"},
+                {"id": 98, "title": "Baseline Control", "status": "completed"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    (specs_dir / "exp_99.json").write_text(
+        json.dumps({
+            "id": 99,
+            "title": "Vulkan KV Cache Quantization",
+            "script_path": "experiments/streamcoder_runner.py",
+            "args": ["--mode", "plain", "--slice", "25"],
+            "compute_budget_s": 1800,
+            "spec_hash": "abcdef1234567890",
+        }),
+        encoding="utf-8",
+    )
+
+    with monkeypatch.context() as m:
+        m.setattr(controller, "SHARED_STATE_PATH", state_file)
+        m.setattr(controller, "LOCKED_SPECS_DIR", specs_dir)
+        header = controller.build_state_header(
+            task_id=99,
+            recent_actions=["ran pytest", "patched cli_bridge", "checked diff"],
+            next_milestone="verify q8_0 VRAM",
+        )
+
+    assert "STATE_HEADER:" in header
+    assert "99" in header
+    assert "abcdef1234" in header
+    assert "verify q8_0 VRAM" in header
+    assert len(header) // 4 < 300
+
+    with TestClient(app):
+        sess = "compact-test-sess"
+        with db_session() as conn:
+            conn.execute("DELETE FROM chat_messages WHERE session_id = ?", (sess,))
+            for i in range(6):
+                conn.execute(
+                    "INSERT INTO chat_messages (session_id, sender, content, plan_json, plan_status, created_at) VALUES (?, ?, ?, ?, 'none', ?)",
+                    (sess, "user" if i % 2 == 0 else "agy", f"Turn {i} " + ("x" * 600), json.dumps({"conversation_id": "conv-old"}), utc_now()),
+                )
+
+        with monkeypatch.context() as m:
+            m.setattr(controller, "SHARED_STATE_PATH", state_file)
+            m.setattr(controller, "LOCKED_SPECS_DIR", specs_dir)
+            res = controller.check_and_compact_session(sess, token_limit=1000, task_id=99)
+
+        assert res["compacted"] is True
+        assert res["reset_thread"] is True
+        assert 1 <= len(res["decisions_and_findings"]) <= 5
+
+        with db_session() as conn:
+            rows = conn.execute("SELECT sender, content, plan_json FROM chat_messages WHERE session_id = ? ORDER BY id ASC", (sess,)).fetchall()
+            assert any(r["sender"] == "system" and "decisions_and_findings:" in r["content"] for r in rows)
+            for r in rows:
+                assert "conv-old" not in (r["plan_json"] or "")
+
+
+def test_sqlite_pragmas_enforced(tmp_path: Path) -> None:
+    from backend.app.db import get_connection
+
+    conn = get_connection(tmp_path / "pragma_test.db")
+    try:
+        assert conn.execute("PRAGMA journal_mode;").fetchone()[0].lower() == "wal"
+        assert conn.execute("PRAGMA synchronous;").fetchone()[0] == 1  # NORMAL
+        assert conn.execute("PRAGMA busy_timeout;").fetchone()[0] == 5000
+        assert conn.execute("PRAGMA temp_store;").fetchone()[0] == 2  # MEMORY
+    finally:
+        conn.close()
+
+
+def test_telemetry_sse_and_context_budget_endpoints() -> None:
+    with TestClient(app) as client:
+        # SSE endpoint throttled to 250ms-500ms batches
+        sse = client.get("/api/telemetry/sse?once=1&interval_ms=100")
+        assert sse.status_code == 200
+        assert "text/event-stream" in sse.headers["content-type"]
+        assert "event: telemetry" in sse.text
+        data_line = next(ln for ln in sse.text.splitlines() if ln.startswith("data: "))
+        payload = json.loads(data_line.removeprefix("data: "))
+        assert payload["batch_interval_ms"] == 250  # clamped to >= 250ms
+        assert "ram" in payload and "cpu" in payload and "active_logs" in payload
+
+        # Context budget + compact endpoints
+        budget = client.get("/api/chat/context-budget?session_id=default&token_limit=16000")
+        assert budget.status_code == 200
+        assert "pct_used" in budget.json()
+        compact = client.post("/api/chat/compact", json={"session_id": "sse-compact-test", "token_limit": 16000, "force": True})
+        assert compact.status_code == 200
+        assert compact.json()["compacted"] is True
+
+
+def test_chat_turn_limits_allow_long_runs(monkeypatch):
+    import sys
+    from backend.app import config
+    from backend.app.services import cli_bridge
+
+    assert config.CHAT_TURN_TIMEOUT_S >= 6 * 3600
+    assert config.CHAT_STALL_TIMEOUT_S > 600
+
+    monkeypatch.setattr(cli_bridge, "CHAT_TURN_TIMEOUT_S", 1)
+    monkeypatch.setattr(cli_bridge, "resolve_cli", lambda agent: sys.executable)
+    monkeypatch.setattr(
+        cli_bridge,
+        "_build_cli_command",
+        lambda agent, cli_bin, full_prompt, eff_mode, model, stream=False, conversation_id=None: (
+            [sys.executable, "-c", "import time; time.sleep(5)"], full_prompt,
+        ),
+    )
+    res = cli_bridge.invoke_cli_agent_stream("agy", "Tester", "hello", include_context=False)
+    assert res["status"] == "timeout"
+
+
+def test_keep_awake_holds_and_releases(monkeypatch):
+    from backend.app.services import keep_awake
+
+    monkeypatch.setattr(keep_awake.shutil, "which", lambda name: "/usr/bin/env")
+    real = keep_awake.subprocess.Popen
+    monkeypatch.setattr(keep_awake.subprocess, "Popen", lambda cmd, **kw: real(["sleep", "30"], **kw))
+    keep_awake.set_keep_awake(True)
+    assert keep_awake.is_active()
+    keep_awake.set_keep_awake(False)
+    assert not keep_awake.is_active()

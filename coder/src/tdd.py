@@ -437,7 +437,7 @@ def _smoke(t, code: str, k: int) -> dict:
         (run / f"smoke.test{ext(t)}").write_text(src)
         _write_tsconfig(t, run)
         _run([str(KIT / "node_modules" / ".bin" / "vitest"), "run", f".runs/{run.name}", "--reporter=json",
-              f"--outputFile={run / 'result.json'}"], _timeout())
+              f"--outputFile={run / 'result.json'}", "--poolOptions.threads.maxThreads=2"], _timeout())
         d = json.loads(out.read_text())
         return {"ok": bool(d.get("import_ok")), "error": d.get("import_error", ""),
                 "render_errors": d.get("render_errors", [])}
@@ -631,7 +631,7 @@ def run_probes(t, code: str, raw: str, tag: str = "probe") -> dict:
         (run / f"probes.test{ext(t)}").write_text(driver_file(t, raw, str(fp)))
         _write_tsconfig(t, run)
         _run([str(KIT / "node_modules" / ".bin" / "vitest"), "run", f".runs/{run.name}", "--reporter=json",
-              f"--outputFile={run / 'result.json'}"], _timeout())
+              f"--outputFile={run / 'result.json'}", "--poolOptions.threads.maxThreads=2"], _timeout())
         return json.loads(fp.read_text())
     except (subprocess.TimeoutExpired, OSError, ValueError):
         return {}
@@ -731,7 +731,7 @@ def tsc_by_cand(out: str, n: int) -> tuple:
 SELFTEST_FILE_TIMEOUT = 8    # seconds per self-test file; a hang counts as a fail (hidden grading keeps its own limit)
 # overnight step 3: was 15 s. One hung candidate cost 70 s (35 s batch timeout + 35 s per-candidate rerun). Per-test timeouts of 3 s
 # turn most hangs into fast failures inside the batch; self-test files normally finish in 1-3 s. Hidden grading is untouched.
-SELFTEST_FLAGS = ["--testTimeout=3000", "--hookTimeout=3000"]
+SELFTEST_FLAGS = ["--testTimeout=3000", "--hookTimeout=3000", "--poolOptions.threads.maxThreads=2"]
 
 
 def unbalanced(code: str) -> bool:

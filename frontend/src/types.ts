@@ -64,6 +64,12 @@ export interface Experiment {
   priority: number;
   use_egpu: number;
   compute_budget_s: number;
+  max_runtime_s?: number | null;
+  stall_timeout_s?: number | null;
+  effective_max_runtime_s?: number;
+  effective_stall_timeout_s?: number;
+  elapsed_s?: number | null;
+  limits_note?: string;
   git_commit: string;
   pid: number | null;
   metrics_json: string;

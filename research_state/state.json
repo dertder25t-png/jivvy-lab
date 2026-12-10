@@ -1,46 +1,46 @@
 {
-  "updated_at": "2026-12-05T02:56:38.733474+00:00",
+  "updated_at": "2026-12-05T07:20:46.141183+00:00",
   "resource_mode": "research",
   "experiment_counts": {
-    "cancelled": 1,
-    "completed": 34,
+    "cancelled": 2,
+    "completed": 37,
     "failed": 2
   },
   "recent_experiments": [
+    {
+      "id": 44,
+      "title": "[QLoRA] Run A: 10-step ROCm smoke, gemma-4-12B-it",
+      "status": "cancelled",
+      "spec_hash": "d1667b527a4238d607d09663827a82ccec4f929e52d98e5ce78992f3215b9f4d",
+      "metrics_json": "{}"
+    },
+    {
+      "id": 43,
+      "title": "[StreamCoder] P2 Vulkan plain full 100-task baseline (overnight)",
+      "status": "completed",
+      "spec_hash": "f42a85abc83ea018fdb651b0bee567516b426968a29c867d800105bf05584887",
+      "metrics_json": "{\"date\": \"2026-12-05 00:12\", \"label\": \"overnight-p2-vulkan-plain-full100\", \"model\": \"gemma4\", \"model_file\": \"gemma-4-12b-it-qat-q4_0.gguf\", \"mode\": \"plain\", \"tasks\": 100, \"pass_rate\": 0.63, \"easy\": 0.8, \"hard\": 0.375, \"typescript\": 0.686, \"react\": 0.714, \"node\": 0.467, \"avg_seconds\": 14.99, \"tokens_per_sec\": 57.7, \"peak_vram_mb\": 7887, \"fail_categories\": {\"test-fail\": 17, \"type-error\": 19, \"timeout\": 1}, \"commit\": \"34ecc2f\", \"details\": \"results/20261205-0012_gemma4.jsonl\", \"git_commit\": \"34ecc2f\", \"git_dirty\": false, \"llm_s\": 14.99, \"harness_s\": 4.36, \"wall_s\": 19.36, \"backend\": \"vulkan\", \"backend_info\": {\"backend\": \"vulkan\", \"device\": \"Vulkan1\", \"llama_cpp\": \"b1-0ac39e4\", \"rocm_version\": null}, \"speed\": {\"mean_s\": 14.99, \"p50_s\": 11.46, \"p95_s\": 35.61, \"ttft_ms_mean\": 803.0, \"ttft_ms_p50\": 759.9, \"decode_tok_s\": 66.2, \"accept\": 0.797, \"median_out_tokens\": 587.5, \"peak_vram_mb\": 7887, \"peak_host_mb\": 4095, \"peak_host_anon_mb\": 1903, \"first_answer_pass\": 53, \"tasks\": 100, \"first_answer_s\": 11.05, \"repaired\": 31, \"capped\": 2, \"grade_extra_s\": 1.47}}"
+    },
+    {
+      "id": 42,
+      "title": "[StreamCoder] P1 Vulkan plain 25-task control (overnight, KV f16)",
+      "status": "completed",
+      "spec_hash": "70ee3ce6f137a5717eff04f7b72a9509d824a4da7869ce9803ccef6fc6c5d49f",
+      "metrics_json": "{\"date\": \"2026-12-04 23:39\", \"label\": \"overnight-p1-vulkan-plain-slice25\", \"model\": \"gemma4\", \"model_file\": \"gemma-4-12b-it-qat-q4_0.gguf\", \"mode\": \"plain\", \"tasks\": 25, \"pass_rate\": 0.64, \"easy\": 0.867, \"hard\": 0.3, \"typescript\": 0.667, \"react\": 0.875, \"node\": 0.375, \"avg_seconds\": 15.59, \"tokens_per_sec\": 54.6, \"peak_vram_mb\": 7883, \"fail_categories\": {\"timeout\": 1, \"type-error\": 2, \"test-fail\": 6}, \"commit\": \"938a774\", \"details\": \"results/20261204-2339_gemma4.jsonl\", \"git_commit\": \"938a774\", \"git_dirty\": false, \"llm_s\": 15.59, \"harness_s\": 12.46, \"wall_s\": 28.08, \"backend\": \"vulkan\", \"backend_info\": {\"backend\": \"vulkan\", \"device\": \"Vulkan1\", \"llama_cpp\": \"b1-0ac39e4\", \"rocm_version\": null}, \"slice\": 25, \"speed\": {\"mean_s\": 15.59, \"p50_s\": 13.12, \"p95_s\": 32.88, \"ttft_ms_mean\": 901.5, \"ttft_ms_p50\": 729.4, \"decode_tok_s\": 60.6, \"accept\": 0.787, \"median_out_tokens\": 607, \"peak_vram_mb\": 7883, \"peak_host_mb\": 4095, \"peak_host_anon_mb\": 1879, \"first_answer_pass\": 13, \"tasks\": 25, \"first_answer_s\": 12.71, \"repaired\": 6, \"capped\": 1, \"grade_extra_s\": 5.08}}"
+    },
+    {
+      "id": 41,
+      "title": "[StreamCoder] Control: Vulkan plain, 25-task slice, commit 5318e0b",
+      "status": "completed",
+      "spec_hash": "c51890bdd5972686c5b4fb1ccb730913b69730863da069881999d20600871dbc",
+      "metrics_json": "{\"date\": \"2026-12-04 21:29\", \"label\": \"vulkan-plain-slice25-control\", \"model\": \"gemma4\", \"model_file\": \"gemma-4-12b-it-qat-q4_0.gguf\", \"mode\": \"plain\", \"tasks\": 25, \"pass_rate\": 0.64, \"easy\": 0.867, \"hard\": 0.3, \"typescript\": 0.667, \"react\": 0.875, \"node\": 0.375, \"avg_seconds\": 29.3, \"tokens_per_sec\": 29.5, \"peak_vram_mb\": 7873, \"fail_categories\": {\"timeout\": 1, \"type-error\": 2, \"test-fail\": 6}, \"commit\": \"5318e0b\", \"details\": \"results/20261204-2129_gemma4.jsonl\", \"git_commit\": \"5318e0b\", \"git_dirty\": false, \"llm_s\": 29.3, \"harness_s\": 12.55, \"wall_s\": 41.88, \"backend\": \"vulkan\", \"backend_info\": {\"backend\": \"vulkan\", \"device\": \"Vulkan1\", \"llama_cpp\": \"b1-0ac39e4\", \"rocm_version\": null}, \"slice\": 25, \"speed\": {\"mean_s\": 29.3, \"p50_s\": 23.31, \"p95_s\": 70.37, \"ttft_ms_mean\": 1398.5, \"ttft_ms_p50\": 1260.1, \"decode_tok_s\": 31.2, \"accept\": 0.787, \"median_out_tokens\": 607, \"peak_vram_mb\": 7873, \"peak_host_mb\": 2146, \"peak_host_anon_mb\": 1879, \"first_answer_pass\": 13, \"tasks\": 25, \"first_answer_s\": 23.78, \"repaired\": 6, \"capped\": 1, \"grade_extra_s\": 5.09}}"
+    },
     {
       "id": 40,
       "title": "[StreamCoder] T2 Vulkan cond-think768, 25-task slice (rerun of #38, idle GPU)",
       "status": "completed",
       "spec_hash": "05160e972ed8bbdcf04ac923bb5394cb2c92448515ade7c76332e641e8f4e8a5",
       "metrics_json": "{\"date\": \"2026-12-04 20:56\", \"label\": \"vulkan-cond-think768-slice25-rerun\", \"model\": \"gemma4\", \"model_file\": \"gemma-4-12b-it-qat-q4_0.gguf\", \"mode\": \"cond-think768\", \"tasks\": 25, \"pass_rate\": 0.64, \"easy\": 0.867, \"hard\": 0.3, \"typescript\": 0.667, \"react\": 0.875, \"node\": 0.375, \"avg_seconds\": 31.58, \"tokens_per_sec\": 41.3, \"peak_vram_mb\": 7872, \"fail_categories\": {\"timeout\": 1, \"type-error\": 3, \"test-fail\": 5}, \"commit\": \"db23001\", \"details\": \"results/20261204-2056_gemma4_cond-think768.jsonl\", \"git_commit\": \"db23001\", \"git_dirty\": true, \"llm_s\": 26.5, \"harness_s\": 11.35, \"wall_s\": 37.85, \"backend\": \"vulkan\", \"backend_info\": {\"backend\": \"vulkan\", \"device\": \"Vulkan1\", \"llama_cpp\": \"b1-0ac39e4\", \"rocm_version\": null}, \"slice\": 25, \"speed\": {\"mean_s\": 31.58, \"p50_s\": 21.38, \"p95_s\": 59.27, \"ttft_ms_mean\": 1109.0, \"ttft_ms_p50\": 1005.7, \"decode_tok_s\": 45.9, \"accept\": 0.762, \"median_out_tokens\": 607, \"peak_vram_mb\": 7872, \"peak_host_mb\": 2024, \"peak_host_anon_mb\": 1746, \"first_answer_pass\": 12, \"tasks\": 25, \"first_answer_s\": 16.51, \"repaired\": 7, \"capped\": 1, \"grade_extra_s\": 0}, \"arch\": {\"first_answer_pass\": 12, \"post_repair_pass\": 16, \"think_triggered_count\": 7, \"rescued\": 4, \"broken\": 0, \"llm_s\": 26.5, \"harness_s\": 11.35, \"llm_draft_s\": 16.51, \"llm_repair_s\": 9.99, \"harness_tsc_s\": 5.08, \"peak_vram_mb\": 7872, \"fail_categories\": {\"timeout\": 1, \"type-error\": 3, \"test-fail\": 5}}}"
-    },
-    {
-      "id": 39,
-      "title": "[StreamCoder] T1 ROCm plain, 25-task slice (-ctxcp 0, -fa off, 6G cap)",
-      "status": "completed",
-      "spec_hash": "35f87efd015ef6fe7d55ba82e4946c95c652272d5c8afec613b6349e99b9dc2d",
-      "metrics_json": "{\"date\": \"2026-12-04 20:38\", \"label\": \"rocm-plain-slice25-ctxcp0\", \"model\": \"gemma4\", \"model_file\": \"gemma-4-12b-it-qat-q4_0.gguf\", \"mode\": \"plain\", \"tasks\": 25, \"pass_rate\": 0.56, \"easy\": 0.733, \"hard\": 0.3, \"typescript\": 0.667, \"react\": 0.625, \"node\": 0.375, \"avg_seconds\": 34.04, \"tokens_per_sec\": 25.0, \"peak_vram_mb\": 8865, \"fail_categories\": {\"type-error\": 3, \"test-fail\": 8}, \"commit\": \"db23001\", \"details\": \"results/20261204-2038_gemma4.jsonl\", \"git_commit\": \"db23001\", \"git_dirty\": true, \"llm_s\": 34.04, \"harness_s\": 2.19, \"wall_s\": 36.27, \"backend\": \"rocm\", \"backend_info\": {\"backend\": \"rocm\", \"device\": \"ROCm0\", \"llama_cpp\": \"b1-0ac39e4\", \"rocm_version\": \"7.1.0-0ubuntu2\"}, \"slice\": 25, \"speed\": {\"mean_s\": 34.04, \"p50_s\": 29.38, \"p95_s\": 70.34, \"ttft_ms_mean\": 939.8, \"ttft_ms_p50\": 744.2, \"decode_tok_s\": 37.0, \"accept\": 0.792, \"median_out_tokens\": 653, \"peak_vram_mb\": 8865, \"peak_host_mb\": 3533, \"peak_host_anon_mb\": 1768, \"first_answer_pass\": 11, \"tasks\": 25, \"first_answer_s\": 25.87, \"repaired\": 8, \"capped\": 0, \"grade_extra_s\": 0.26}}"
-    },
-    {
-      "id": 38,
-      "title": "[StreamCoder] T2 Vulkan cond-think768, 25-task slice",
-      "status": "failed",
-      "spec_hash": "598f1ed7ee0ecb0f03cedbb1ad3079f2533df19341cd177c4e330888fda34be6",
-      "metrics_json": "{}"
-    },
-    {
-      "id": 37,
-      "title": "[StreamCoder] T1 ROCm plain, 25-task slice (-fa off, 6G cap)",
-      "status": "cancelled",
-      "spec_hash": "034e4fdfb066311783150ea3da2f14311e36dfc15dc963fb66333b7567dbdc9c",
-      "metrics_json": "{}"
-    },
-    {
-      "id": 36,
-      "title": "[StreamCoder] T1 ROCm plain, 25-task slice (-fa off)",
-      "status": "failed",
-      "spec_hash": "42955577242062267149d0d780d32cb61e2f58d2dad9e05a20677b1f641ea626",
-      "metrics_json": "{}"
     }
   ],
   "active_memory": [

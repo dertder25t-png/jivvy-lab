@@ -1,0 +1,17 @@
+{
+  "id": 44,
+  "title": "[QLoRA] Run A: 10-step ROCm smoke, gemma-4-12B-it",
+  "script_path": "experiments/qlora_smoke.py",
+  "args": [
+    "--model",
+    "google/gemma-4-12B-it",
+    "--steps",
+    "10"
+  ],
+  "spec": {},
+  "compute_budget_s": 1800,
+  "spec_hash": "d1667b527a4238d607d09663827a82ccec4f929e52d98e5ce78992f3215b9f4d",
+  "benchmark_hash": "59ab6ff12fb65979eb7fb8dc9eab6bdeff50f7237188b1390c26e3ef78840a43",
+  "approved_by": "claude-for-user",
+  "locked_at": "2026-12-05T06:50:45.546094+00:00"
+}

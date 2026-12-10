@@ -80,9 +80,44 @@ def get_temperatures() -> dict[str, float]:
             raw = _read_int(temp_file)
             if raw is not None and raw > 0:
                 readings.append(round(raw / 1000.0, 1))
+            if name == "amdgpu":
+                # Per-sensor detail (edge / junction / mem) — each has its own rated limit.
+                label = (_read_text(Path(str(temp_file).replace("_input", "_label"))) or temp_file.stem).lower()
+                if raw is not None and raw > 0:
+                    temps[f"amdgpu_{label}"] = round(raw / 1000.0, 1)
         if readings:
             temps[name] = max(readings)
+    # Headline GPU temperature = 'edge' (what system monitors show). Hot spot / VRAM stay
+    # available as amdgpu_junction / amdgpu_mem; the watchdog checks each against its own limit.
+    if "amdgpu_edge" in temps:
+        temps["amdgpu"] = temps["amdgpu_edge"]
     return temps
+
+
+# Fallback rated limits (°C) if the driver doesn't expose tempN_crit.
+_GPU_CRIT_DEFAULTS = {"edge": 100.0, "junction": 110.0, "mem": 108.0}
+
+
+def get_gpu_thermal_headroom() -> list[dict[str, float | str]]:
+    """Each amdgpu sensor with its temperature, rated critical limit and headroom (crit - temp)."""
+    out: list[dict[str, float | str]] = []
+    hwmon_root = Path("/sys/class/hwmon")
+    if not hwmon_root.exists():
+        return out
+    for hw in sorted(hwmon_root.iterdir()):
+        if _read_text(hw / "name") != "amdgpu":
+            continue
+        for temp_file in hw.glob("temp*_input"):
+            raw = _read_int(temp_file)
+            if raw is None or raw <= 0:
+                continue
+            base = str(temp_file)[: -len("_input")]
+            label = (_read_text(Path(base + "_label")) or temp_file.stem).lower()
+            crit_raw = _read_int(Path(base + "_crit"))
+            crit = round(crit_raw / 1000.0, 1) if crit_raw and 0 < crit_raw < 200000 else _GPU_CRIT_DEFAULTS.get(label, 100.0)
+            temp = round(raw / 1000.0, 1)
+            out.append({"sensor": label, "temp": temp, "crit": crit, "headroom": round(crit - temp, 1)})
+    return out
 
 
 def get_amd_egpu_status() -> dict[str, Any]:
@@ -146,6 +181,41 @@ def get_telemetry_snapshot() -> dict[str, Any]:
         "temps": temps,
         "egpu": egpu,
     }
+
+
+def read_log_tail(path: Path, tail_lines: int = 10, max_bytes: int = 64 * 1024) -> str:
+    """Last `tail_lines` lines of a file, reading at most `max_bytes` from its end (logs can be huge)."""
+    with path.open("rb") as fh:
+        fh.seek(0, 2)
+        size = fh.tell()
+        fh.seek(max(0, size - max_bytes))
+        data = fh.read()
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    if size > max_bytes and lines:
+        lines = lines[1:]  # first line is probably partial
+    return "\n".join(lines[-tail_lines:])
+
+
+def get_active_run_logs(experiments: list[dict[str, Any]], tail_lines: int = 10) -> list[dict[str, Any]]:
+    """Collect compact log tails for active/running experiments for SSE batching."""
+    logs: list[dict[str, Any]] = []
+    for exp in experiments:
+        lp = exp.get("log_path") or ""
+        tail = ""
+        if lp:
+            p = Path(lp)
+            if p.exists() and p.is_file():
+                try:
+                    tail = read_log_tail(p, tail_lines)
+                except OSError:
+                    tail = ""
+        logs.append({
+            "experiment_id": exp.get("id"),
+            "title": exp.get("title", ""),
+            "status": exp.get("status", ""),
+            "tail": tail,
+        })
+    return logs
 
 
 def run_egpu_recover() -> dict[str, Any]:

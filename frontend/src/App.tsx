@@ -9,7 +9,7 @@ import {
   Sliders,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { api, telemetryWsUrl } from './api';
+import { api } from './api';
 import { AgentBrainView } from './components/AgentBrainView';
 import { AgentsView } from './components/AgentsView';
 import { ChatView } from './components/ChatView';
@@ -39,7 +39,7 @@ export default function App() {
   const [wsConnected, setWsConnected] = useState(false);
 
   useEffect(() => {
-    let ws: WebSocket | null = null;
+    let es: EventSource | null = null;
     let fallbackTimer: number | null = null;
     let unmounted = false;
 
@@ -48,17 +48,19 @@ export default function App() {
       .catch(() => {});
 
     function connect() {
-      ws = new WebSocket(telemetryWsUrl());
-      ws.onopen = () => setWsConnected(true);
-      ws.onmessage = (ev) => {
+      es = new EventSource('/api/telemetry/sse?interval_ms=350');
+      es.onopen = () => setWsConnected(true);
+      es.addEventListener('telemetry', (ev) => {
         try {
-          setTelemetry(JSON.parse(ev.data));
+          setTelemetry(JSON.parse((ev as MessageEvent).data));
+          setWsConnected(true);
         } catch {
           // ignore
         }
-      };
-      ws.onclose = () => {
+      });
+      es.onerror = () => {
         setWsConnected(false);
+        es?.close();
         if (!unmounted) {
           fallbackTimer = window.setTimeout(connect, 4000);
         }
@@ -69,7 +71,7 @@ export default function App() {
     return () => {
       unmounted = true;
       if (fallbackTimer) clearTimeout(fallbackTimer);
-      ws?.close();
+      es?.close();
     };
   }, []);
 
@@ -101,6 +103,8 @@ export default function App() {
           {TABS.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
+              type="button"
+              aria-current={tab === id ? 'page' : undefined}
               onClick={() => setTab(id)}
               className={`flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
                 tab === id

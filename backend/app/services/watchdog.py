@@ -1,18 +1,32 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+import hashlib
 import json
+import logging
+import os
 import re
+import shutil
+import signal
+import time
 import threading
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..config import RESOURCE_MODES
-from ..db import db_session, utc_now
-from .controller import cancel_experiment, pause_experiment, start_experiment
-from .hardware import get_telemetry_snapshot, run_egpu_recover
+from ..config import LOGS_DIR, RESOURCE_MODES, STATE_DIR
+from ..db import db_session, effective_limits, utc_now
+from .controller import (
+    cancel_experiment,
+    mark_experiment_ended,
+    pause_experiment,
+    pid_is_alive,
+    start_experiment,
+)
+from .keep_awake import set_keep_awake
+from .hardware import get_gpu_thermal_headroom, get_telemetry_snapshot, run_egpu_recover
 
 
 def record_watchdog_event(
@@ -55,17 +69,34 @@ def run_watchdog_check() -> dict[str, Any]:
 
     cpu_temp = max((temps.get("coretemp", 0.0), temps.get("k10temp", 0.0), temps.get("acpitz", 0.0)))
     gpu_temp = temps.get("amdgpu", 0.0)
+    # Judge each GPU sensor against its OWN rated limit (VRAM is rated ~108C, junction ~110C,
+    # edge ~100C). Comparing the hottest sensor to one fixed number caused false alarms/pauses.
+    gpu_warn_margin = float(os.environ.get("JIVVY_GPU_WARN_HEADROOM_C", "10"))
+    gpu_crit_margin = float(os.environ.get("JIVVY_GPU_CRIT_HEADROOM_C", "4"))
+    try:
+        gpu_sensors = get_gpu_thermal_headroom()
+    except Exception:
+        gpu_sensors = []
+    if gpu_sensors:
+        worst = min(gpu_sensors, key=lambda g: float(g["headroom"]))
+        gpu_desc = f"GPU {worst['sensor']}={worst['temp']}C of {worst['crit']}C limit"
+        gpu_crit = float(worst["headroom"]) <= gpu_crit_margin
+        gpu_warn = float(worst["headroom"]) <= gpu_warn_margin
+    else:
+        gpu_desc = f"GPU={gpu_temp}C"
+        gpu_crit = gpu_temp >= 96.0
+        gpu_warn = gpu_temp >= 90.0
 
     with db_session() as conn:
         running = [
             dict(r)
             for r in conn.execute(
-                "SELECT id, title, use_egpu, compute_budget_s, started_at FROM experiments WHERE status = 'running'"
+                "SELECT id, title, use_egpu, compute_budget_s, max_runtime_s, started_at FROM experiments WHERE status = 'running'"
             ).fetchall()
         ]
 
     # 1. Thermal protection
-    if cpu_temp >= 98.0 or gpu_temp >= 96.0:
+    if cpu_temp >= 98.0 or gpu_crit:
         for exp in running:
             try:
                 pause_experiment(exp["id"])
@@ -75,17 +106,17 @@ def run_watchdog_check() -> dict[str, Any]:
         record_watchdog_event(
             "critical",
             "overheat",
-            f"Critical temperature detected (CPU={cpu_temp}C, GPU={gpu_temp}C)",
+            f"Critical temperature detected (CPU={cpu_temp}C, {gpu_desc})",
             "; ".join(actions) or "alerted",
             dedupe_window_s=120,
         )
-    elif cpu_temp >= 92.0 or gpu_temp >= 90.0:
+    elif cpu_temp >= 92.0 or gpu_warn:
         record_watchdog_event(
             "warn",
             "thermal_warn",
-            f"Elevated temperature (CPU={cpu_temp}C, GPU={gpu_temp}C)",
+            f"Elevated temperature (CPU={cpu_temp}C, {gpu_desc})",
             "monitoring",
-            dedupe_window_s=120,
+            dedupe_window_s=1800,
         )
 
     # 2. eGPU disconnect / unbound driver check
@@ -109,11 +140,31 @@ def run_watchdog_check() -> dict[str, Any]:
         try:
             started = datetime.fromisoformat(exp["started_at"])
             elapsed = (now - started).total_seconds()
-            if elapsed > float(exp["compute_budget_s"]):
+            cap = effective_limits(exp)[0]
+            if cap > 0 and elapsed > cap:
                 cancel_experiment(exp["id"])
-                action = f"Cancelled exp #{exp['id']} after {int(elapsed)}s (budget {exp['compute_budget_s']}s)"
+                action = (
+                    f"Cancelled exp #{exp['id']} after {int(elapsed)}s: max runtime {cap}s reached. "
+                    f"To allow longer next time set it when creating, or extend while running: "
+                    f"labctl exp limits {exp['id']} --max-runtime 6h --reason ..."
+                )
                 actions.append(action)
                 record_watchdog_event("warn", "compute_budget_exceeded", action, "cancelled")
+            elif cap > 0 and elapsed >= 0.9 * cap:
+                tag = f"Exp #{exp['id']} has used"
+                with db_session() as conn:
+                    seen = conn.execute(
+                        "SELECT 1 FROM watchdog_events WHERE event_type = 'limit_approaching' AND message LIKE ? LIMIT 1",
+                        (f"{tag}%(runtime limit {cap}s)%",),
+                    ).fetchone()
+                if not seen:
+                    record_watchdog_event(
+                        "warn",
+                        "limit_approaching",
+                        f"{tag} {int(elapsed)}s of its max runtime (runtime limit {cap}s) and will be cancelled soon. "
+                        f"Extend with: labctl exp limits {exp['id']} --max-runtime <longer, e.g. 6h> --reason ...",
+                        "alerted",
+                    )
         except Exception:
             pass
 
@@ -174,6 +225,118 @@ def evaluate_watchers(
         return _evaluate_watchers_locked(on_trigger=on_trigger)
 
 
+FINAL_EXPERIMENT_STATUSES = ("completed", "failed", "cancelled", "interrupted")
+
+
+def _experiment_finish_summary(exp_id: int) -> tuple[str, str]:
+    """Return (summary text, status) for a final experiment: status, metrics, error, last ~40 log lines (<= ~3000 chars)."""
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM experiments WHERE id = ?", (exp_id,)).fetchone()
+    if not row:
+        return "", ""
+    status = row["status"]
+    parts = [f"Experiment #{row['id']} ({row['title']}) finished with status: {status}."]
+    metrics = (row["metrics_json"] or "").strip()
+    if metrics and metrics != "{}":
+        parts.append(f"Metrics: {metrics[:800]}")
+    err = (row["error_message"] or "").strip()
+    if err:
+        parts.append(f"Error: {err[:600]}")
+    log_path = (row["log_path"] or "").strip()
+    if log_path:
+        try:
+            lp = Path(log_path)
+            if lp.is_file():
+                with lp.open("rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    fh.seek(max(0, fh.tell() - 8000))
+                    tail = fh.read().decode("utf-8", errors="replace")
+                lines = tail.splitlines()[-40:]
+                parts.append("Last log lines:\n```\n" + "\n".join(lines)[-1400:] + "\n```")
+        except Exception:
+            pass
+    return "\n".join(parts)[:3000], status
+
+
+def _experiment_done_reason(exp_id: int) -> tuple[str, str]:
+    """('' , '') while the experiment is not final; otherwise (reason text, dedupe key)."""
+    text, status = _experiment_finish_summary(exp_id)
+    if status not in FINAL_EXPERIMENT_STATUSES:
+        return "", ""
+    return text, f"done:{exp_id}:{status}"
+
+
+AUTO_NOTIFY_PROMPT = (
+    "Your experiment finished. Review the result, record findings in memory, and continue the research plan."
+)
+
+
+def notify_finished_experiments(
+    on_trigger: Callable[[dict[str, Any], str], Any] | None = None,
+) -> list[int]:
+    """Wake the originating chat session once for each finished experiment it created (unless a watcher already covers it)."""
+    if on_trigger is None:
+        return []
+    marks = ",".join("?" for _ in FINAL_EXPERIMENT_STATUSES)
+    with db_session() as conn:
+        exps = [
+            dict(r)
+            for r in conn.execute(
+                f"SELECT id, origin_session_id, origin_agent FROM experiments "
+                f"WHERE status IN ({marks}) AND COALESCE(origin_session_id,'') != '' AND COALESCE(notify_state,'') = '' ORDER BY id ASC",
+                FINAL_EXPERIMENT_STATUSES,
+            ).fetchall()
+        ]
+    sent: list[int] = []
+    for e in exps:
+        eid, sid = int(e["id"]), e["origin_session_id"]
+        agent = e["origin_agent"] or "claude"
+        with db_session() as conn:
+            wrows = conn.execute(
+                "SELECT enabled, last_state, last_triggered_at FROM agent_watchers "
+                "WHERE watch_type = 'experiment' AND target = ? AND session_id = ?",
+                (str(eid), sid),
+            ).fetchall()
+        # Covered only by a watcher that will still fire, or one that already delivered a final state.
+        # A disabled one-shot watcher that fired earlier (e.g. on 'running') cannot deliver the result.
+        final_states = {f"{eid}:{st}" for st in FINAL_EXPERIMENT_STATUSES}
+        covered = any(
+            int(w["enabled"] or 0) == 1
+            or (
+                (w["last_triggered_at"] or "")
+                and (
+                    (w["last_state"] or "").startswith(f"done:{eid}:")
+                    or bool(final_states & set((w["last_state"] or "").split(";")))
+                )
+            )
+            for w in wrows
+        )
+        if covered:
+            state = "watcher"
+        else:
+            text, _status = _experiment_finish_summary(eid)
+            watcher = {
+                "id": f"exp-auto-{eid}",
+                "name": f"Experiment #{eid} finished",
+                "session_id": sid,
+                "agent": agent,
+                "prompt": AUTO_NOTIFY_PROMPT,
+                "permission_mode": "auto",
+            }
+            try:
+                ok = on_trigger(watcher, text) is not False
+            except Exception:
+                _log.exception("auto-notify failed for experiment %s", eid)
+                ok = False
+            if not ok:
+                continue  # session busy: retry next tick (callback queues it, deduped by id)
+            state = "sent"
+            sent.append(eid)
+        with db_session() as conn:
+            conn.execute("UPDATE experiments SET notify_state = ? WHERE id = ?", (state, eid))
+    return sent
+
+
 def _evaluate_watchers_locked(
     on_trigger: Callable[[dict[str, Any], str], Any] | None = None,
 ) -> list[dict[str, Any]]:
@@ -215,6 +378,11 @@ def _evaluate_watchers_locked(
                         reason = f"Log `{target}` updated ({prev_size}B -> {size}B):\n```\n{tail[-1500:]}\n```"
                 except Exception as exc:
                     reason = f"Failed reading watched log `{target}`: {exc}"
+        elif wtype == "experiment" and target.isdigit() and pattern.lower() in ("", "done"):
+            done_reason, done_key = _experiment_done_reason(int(target))
+            if done_reason and last_state != done_key:
+                reason = done_reason
+                new_state = done_key
         elif wtype == "experiment":
             with db_session() as conn:
                 if target.isdigit():
@@ -282,14 +450,340 @@ def _evaluate_watchers_locked(
 
 _WATCHER_CALLBACK: Callable[[dict[str, Any], str], Any] | None = None
 
+FORCED_PIVOT_MESSAGE = (
+    "SYSTEM_FORCED_PIVOT: Loop or zero-progress stall detected. "
+    "Stop repeating the same failing command or zero-diff turn. "
+    "Inspect ONLY the specific failing assertion/error line, state your hypothesis in one sentence, "
+    "and try a genuinely different approach."
+)
+
+_TASK_LOOP_LOCK = threading.Lock()
+_TASK_LOOP_STATE: dict[str, dict[str, deque[Any]]] = {}
+
+
+def _get_task_window(task_id: str) -> dict[str, deque[Any]]:
+    state = _TASK_LOOP_STATE.get(task_id)
+    if state is None:
+        state = {
+            "steps": deque(maxlen=3),
+            "diffs": deque(maxlen=3),
+        }
+        _TASK_LOOP_STATE[task_id] = state
+    return state
+
+
+def record_task_step(
+    task_id: str,
+    command: str = "",
+    tool_name: str = "",
+    success: bool = True,
+    diff_size: int | None = None,
+) -> dict[str, Any]:
+    """Track last 3 tool/command hashes and diff sizes per active task; trigger forced pivot on loop/stall."""
+    raw_sig = f"{tool_name}:{command}".strip(":")
+    cmd_hash = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:16] if raw_sig else ""
+
+    reason = ""
+    with _TASK_LOOP_LOCK:
+        win = _get_task_window(task_id)
+        if cmd_hash:
+            win["steps"].append((cmd_hash, bool(success)))
+        if diff_size is not None:
+            win["diffs"].append(int(diff_size))
+
+        steps = list(win["steps"])
+        diffs = list(win["diffs"])
+
+        if len(steps) >= 2 and not steps[-1][1] and not steps[-2][1] and steps[-1][0] == steps[-2][0]:
+            reason = f"repeated failing command ({steps[-1][0]})"
+        elif len(diffs) >= 2 and diffs[-1] == 0 and diffs[-2] == 0:
+            reason = "zero file diff across 2 consecutive turns"
+
+    if reason:
+        try:
+            record_watchdog_event(
+                "warn",
+                "agent_loop_detected",
+                f"Task {task_id}: {reason}",
+                "forced_pivot",
+                dedupe_window_s=30,
+            )
+        except Exception:
+            pass
+        return {
+            "interrupt": True,
+            "reason": reason,
+            "message": FORCED_PIVOT_MESSAGE,
+            "recent_hashes": [h for h, _ in steps],
+            "recent_diffs": diffs,
+        }
+
+    return {
+        "interrupt": False,
+        "reason": "",
+        "message": "",
+        "recent_hashes": [h for h, _ in steps],
+        "recent_diffs": diffs,
+    }
+
+
+def get_task_steps(task_id: str) -> dict[str, Any]:
+    with _TASK_LOOP_LOCK:
+        win = _TASK_LOOP_STATE.get(task_id)
+        if not win:
+            return {"recent_hashes": [], "recent_diffs": []}
+        return {
+            "recent_hashes": [h for h, _ in win["steps"]],
+            "recent_diffs": list(win["diffs"]),
+        }
+
+
+def clear_task_steps(task_id: str) -> None:
+    with _TASK_LOOP_LOCK:
+        _TASK_LOOP_STATE.pop(task_id, None)
+
 
 def set_watcher_callback(cb: Callable[[dict[str, Any], str], Any] | None) -> None:
     global _WATCHER_CALLBACK
     _WATCHER_CALLBACK = cb
 
 
+# ---------------------------------------------------------------------------
+# Guardrails (each check is independently try/except-wrapped; none may raise)
+# ---------------------------------------------------------------------------
+_log = logging.getLogger("jivvy.watchdog")
+_GB = 1024 ** 3
+_MB = 1024 ** 2
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except Exception:
+        return default
+
+
+def _guard_cfg() -> dict[str, float]:
+    return {
+        "disk_warn_gb": _env_float("JIVVY_DISK_WARN_GB", 10),
+        "disk_crit_gb": _env_float("JIVVY_DISK_CRIT_GB", 3),
+        "ram_warn_pct": _env_float("JIVVY_RAM_WARN_PCT", 90),
+        "ram_crit_pct": _env_float("JIVVY_RAM_CRIT_PCT", 96),
+        "stall_s": _env_float("JIVVY_STALL_S", 7200),  # 2 h with no log growth => stuck (quiet training runs need room); 0 disables
+        "log_max_mb": _env_float("JIVVY_LOG_MAX_MB", 200),
+        "log_keep_mb": _env_float("JIVVY_LOG_KEEP_MB", 20),
+        "db_check_interval_s": _env_float("JIVVY_DB_CHECK_INTERVAL_S", 600),
+    }
+
+
+def check_disk_space() -> list[str]:
+    cfg = _guard_cfg()
+    out: list[str] = []
+    seen: set[int] = set()
+    for label, path in (("workspace", STATE_DIR), ("logs", LOGS_DIR)):
+        try:
+            usage = shutil.disk_usage(str(path))
+            dev = os.stat(str(path)).st_dev
+            if dev in seen:
+                continue
+            seen.add(dev)
+            free_gb = usage.free / _GB
+            if free_gb < cfg["disk_crit_gb"]:
+                record_watchdog_event("critical", "disk_critical", f"Disk critically low on {label} ({path}): {free_gb:.1f} GB free", "alerted", dedupe_window_s=600)
+                out.append(f"disk critical {free_gb:.1f}GB")
+            elif free_gb < cfg["disk_warn_gb"]:
+                record_watchdog_event("warn", "disk_low", f"Disk low on {label} ({path}): {free_gb:.1f} GB free", "alerted", dedupe_window_s=1800)
+                out.append(f"disk low {free_gb:.1f}GB")
+        except Exception:
+            _log.exception("disk check failed")
+    return out
+
+
+def check_memory_pressure() -> str:
+    cfg = _guard_cfg()
+    try:
+        import psutil
+
+        vm = psutil.virtual_memory()
+        pct, avail_gb = float(vm.percent), vm.available / _GB
+    except Exception:
+        return ""
+    try:
+        if pct >= cfg["ram_crit_pct"]:
+            record_watchdog_event("critical", "ram_critical", f"RAM critically high: {pct:.0f}% used, {avail_gb:.1f} GB available", "alerted", dedupe_window_s=300)
+            return "ram critical"
+        if pct >= cfg["ram_warn_pct"]:
+            record_watchdog_event("warn", "ram_pressure", f"RAM pressure: {pct:.0f}% used, {avail_gb:.1f} GB available", "alerted", dedupe_window_s=600)
+            return "ram warn"
+    except Exception:
+        _log.exception("ram check failed")
+    return ""
+
+
+def check_stuck_experiments(now_ts: float | None = None) -> list[str]:
+    """Experiments 'running' with a dead PID, or with no log growth for JIVVY_STALL_S, are closed out."""
+    cfg = _guard_cfg()
+    now_ts = time.time() if now_ts is None else now_ts
+    actions: list[str] = []
+    with db_session() as conn:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, pid, script_path, log_path, started_at, stall_timeout_s FROM experiments WHERE status = 'running'"
+            ).fetchall()
+        ]
+    for r in rows:
+        try:
+            exp_id, pid = int(r["id"]), r["pid"]
+            if not pid_is_alive(pid, r["script_path"] or ""):
+                st = mark_experiment_ended(exp_id, "process is no longer alive but experiment was still marked running", only_if_pid=pid)
+                msg = f"Exp #{exp_id} pid {pid} dead while 'running'; marked {st}"
+                record_watchdog_event("warn", "experiment_dead_pid", msg, st)
+                actions.append(msg)
+                continue
+            per = effective_limits(r)[1]
+            stall_s = cfg["stall_s"] if per is None else float(per)
+            if stall_s <= 0:
+                continue
+            last = None
+            try:
+                last = os.stat(r["log_path"]).st_mtime if r["log_path"] else None
+            except OSError:
+                pass
+            if last is None:
+                started = _parse_iso(r["started_at"] or "")
+                last = started.timestamp() if started else None
+            if last is not None and now_ts - last > stall_s:
+                try:
+                    os.killpg(int(pid), signal.SIGKILL)
+                except Exception:
+                    pass
+                st = mark_experiment_ended(exp_id, f"stuck: no log output for {int(now_ts - last)}s (stall limit {int(stall_s)}s; extend with: labctl exp limits {exp_id} --stall-timeout 6h, or 0 for none); killed by watchdog", only_if_pid=pid)
+                msg = f"Exp #{exp_id} stalled (no log growth {int(now_ts - last)}s); killed, marked {st}"
+                record_watchdog_event("critical", "experiment_stalled", msg, "killed")
+                actions.append(msg)
+        except Exception:
+            _log.exception("stuck-experiment check failed for %s", r.get("id"))
+    return actions
+
+
+def rotate_oversized_logs() -> list[str]:
+    """Truncate non-active logs over JIVVY_LOG_MAX_MB down to their last JIVVY_LOG_KEEP_MB.
+
+    Logs of running/paused experiments are never rewritten (the child writes through a non-append
+    fd, so truncating would leave a sparse file); they only raise an alert.
+    """
+    cfg = _guard_cfg()
+    max_b, keep_b = int(cfg["log_max_mb"] * _MB), int(cfg["log_keep_mb"] * _MB)
+    out: list[str] = []
+    with db_session() as conn:
+        active = {r["log_path"] for r in conn.execute("SELECT log_path FROM experiments WHERE status IN ('running','paused')").fetchall()}
+    try:
+        files = [f for f in LOGS_DIR.iterdir() if f.is_file()]
+    except Exception:
+        return out
+    for f in files:
+        try:
+            size = f.stat().st_size
+            if size <= max_b:
+                continue
+            if str(f) in active:
+                record_watchdog_event("warn", "log_oversized", f"Active log {f.name} is {size // _MB} MB", "alerted", dedupe_window_s=3600)
+                continue
+            with f.open("rb") as fh:
+                fh.seek(max(0, size - keep_b))
+                tail = fh.read()
+            with f.open("wb") as fh:
+                fh.write(b"[...truncated by lab watchdog...]\n" + tail)
+            out.append(f"truncated {f.name} {size // _MB}MB -> {keep_b // _MB}MB")
+        except Exception:
+            _log.exception("log rotation failed for %s", f)
+    if out:
+        try:
+            record_watchdog_event("info", "log_rotated", "; ".join(out)[:240], "truncated")
+        except Exception:
+            pass
+    return out
+
+
+_LAST_DB_CHECK = 0.0
+
+
+def check_db_health(force: bool = False) -> str:
+    """Verify WAL + busy_timeout are on, and run PRAGMA quick_check every JIVVY_DB_CHECK_INTERVAL_S."""
+    global _LAST_DB_CHECK
+    cfg = _guard_cfg()
+    now = time.monotonic()
+    if not force and _LAST_DB_CHECK and now - _LAST_DB_CHECK < cfg["db_check_interval_s"]:
+        return ""
+    _LAST_DB_CHECK = now
+    try:
+        with db_session() as conn:
+            mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+            busy = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+            res = str(conn.execute("PRAGMA quick_check").fetchone()[0])
+        problems = []
+        if mode != "wal":
+            problems.append(f"journal_mode={mode}")
+        if busy < 1000:
+            problems.append(f"busy_timeout={busy}")
+        if res.lower() != "ok":
+            problems.append(f"quick_check={res[:120]}")
+        if problems:
+            record_watchdog_event("critical", "db_unhealthy", "SQLite problem: " + ", ".join(problems), "alerted", dedupe_window_s=600)
+            return "; ".join(problems)
+    except Exception as exc:
+        try:
+            record_watchdog_event("critical", "db_unhealthy", f"SQLite check failed: {exc}", "alerted", dedupe_window_s=600)
+        except Exception:
+            pass
+        return f"error {exc}"
+    return ""
+
+
+def run_guardrail_checks() -> dict[str, Any]:
+    """Run every guardrail independently; one failing never blocks the others."""
+    results: dict[str, Any] = {}
+    for name, fn in (
+        ("disk", check_disk_space),
+        ("memory", check_memory_pressure),
+        ("stuck", check_stuck_experiments),
+        ("logs", rotate_oversized_logs),
+        ("db", check_db_health),
+    ):
+        try:
+            results[name] = fn()
+        except Exception as exc:
+            _log.exception("guardrail %s failed", name)
+            results[name] = f"error: {exc}"
+    return results
+
+
+def _lab_is_busy() -> bool:
+    busy = False
+    try:
+        from ..routes.chat import CHAT_JOBS, CHAT_JOBS_LOCK
+
+        with CHAT_JOBS_LOCK:
+            busy = any(j.get("status") == "running" for j in CHAT_JOBS.values())
+    except Exception:
+        _log.exception("chat busy check failed")
+    if busy:
+        return True
+    try:
+        with db_session() as conn:
+            return conn.execute(
+                "SELECT 1 FROM experiments WHERE status IN ('running', 'paused') LIMIT 1"
+            ).fetchone() is not None
+    except Exception:
+        _log.exception("experiment busy check failed")
+        return False
+
+
 async def watchdog_loop(stop_event: asyncio.Event) -> None:
+    """Never dies: every step is isolated; failures are logged and the loop keeps going."""
     while not stop_event.is_set():
+        interval = 10.0
         try:
             with db_session() as conn:
                 mode_row = conn.execute(
@@ -297,12 +791,31 @@ async def watchdog_loop(stop_event: asyncio.Event) -> None:
                 ).fetchone()
                 mode = json.loads(mode_row["value_json"]) if mode_row else "research"
             interval = float(RESOURCE_MODES.get(mode, RESOURCE_MODES["research"])["watchdog_interval_s"])
-            run_watchdog_check()
-            if RESOURCE_MODES.get(mode, {}).get("allow_cloud_agents", True):
-                evaluate_watchers(on_trigger=_WATCHER_CALLBACK)
         except Exception:
-            interval = 10.0
+            mode = "research"
+            _log.exception("watchdog: reading mode failed")
+        for step in (
+            run_watchdog_check,
+            run_guardrail_checks,
+            lambda: set_keep_awake(_lab_is_busy()),
+            lambda: evaluate_watchers(on_trigger=_WATCHER_CALLBACK)
+            if RESOURCE_MODES.get(mode, {}).get("allow_cloud_agents", True)
+            else None,
+            lambda: notify_finished_experiments(on_trigger=_WATCHER_CALLBACK)
+            if RESOURCE_MODES.get(mode, {}).get("allow_cloud_agents", True)
+            else _log.info("auto-notify skipped: resource mode %s disallows cloud agents", mode),
+        ):
+            try:
+                await asyncio.to_thread(step)
+            except asyncio.CancelledError:
+                raise
+            except BaseException:
+                _log.exception("watchdog step failed")
         try:
-            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+            await asyncio.wait_for(stop_event.wait(), timeout=max(1.0, interval))
         except asyncio.TimeoutError:
             continue
+    try:
+        set_keep_awake(False)
+    except Exception:
+        pass

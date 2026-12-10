@@ -1,12 +1,39 @@
 # StreamCoder 3-test starter suite: results
 
-Status on 2026-12-04: ROCm works. Test 1 has a 25-task slice (#39). Test 2 (cond-think768) has a 25-task Vulkan slice (#40). Test 3 (QLoRA) is rehearsed on a small model and waiting on the Gemma weights. No 100-task run yet.
+Status on 2026-12-04: ROCm works. Test 1 has a 25-task slice (#39). Test 2 (cond-think768) has a 25-task Vulkan slice (#40). A same-code Vulkan plain control (#41) shows today's runs are slow even without code or mode differences. Test 3 (QLoRA) passed Step 1, is rehearsed on a small model and is waiting on the Gemma weights. No 100-task run yet.
+
+## Overnight run (2026-12-04/05): experiments #42-#44
+Full details: [OVERNIGHT_LAB_REPORT.md](OVERNIGHT_LAB_REPORT.md). This section supersedes the older status line, "No 100-task run yet" and "waiting on the Gemma weights" below.
+
+| Run | Result | Verdict |
+|---|---|---|
+| #42 Vulkan plain, 25 tasks | 16/25, 15.59 s model time, 54.6 tok/s | **Go.** Same tasks passed as #32, #40, #41; the evening slowdown did not repeat (cause not proven) |
+| #43 Vulkan plain, 100 tasks | 63/100, 14.99 s model time, 57.7 tok/s | **Go.** New baseline; identical pass set to 2026-12-02 (#32) |
+| #44 QLoRA Run A, gemma-4-12B-it | Host out of memory while loading weights; 0 training steps | **No-Go.** Needs a reboot and a memory fix before retrying |
+| QLoRA Run B (cancel gate) | Not run | **Not tested** |
 
 ## ROCm fixes (made 2026-12-04, before #39)
 1. Slow prompt reading: ROCm servers get `-ctxcp 0` from `setup/gen_server.sh`; Vulkan is unaffected. With MTP on, prompt reading went from 57-73 to 285-443 tok/s (Vulkan 324-354). Writing: ROCm about 35 tok/s, Vulkan 38-46. Trade-off: a new request cannot reuse a prompt shared with the previous one.
 2. Flash-attention crash: patched in `llama.cpp/ggml/src/ggml-cuda/fattn-common.cuh`. Keep `-fa off` on ROCm anyway (24 tok/s prompt reading with it on).
 
 Experiments #36 and #37 predate fix 1.
+
+## Vulkan plain control (experiment #41, 2026-12-04)
+**Completed, 25 of 25 tasks.** Commit `5318e0b` (`git_dirty` false), plain mode, `setup/arm_server.sh gemma4-mtp`, default 4G cap. The server command matches the 2026-12-02 baseline's in the `sc-gen` journal (same llama.cpp binary dated 2026-11-26; the project folder has since moved). Results: `results/20261204-2129_gemma4.jsonl`.
+
+| Same 25 tasks | Plain #41 (today) | cond-think768 #40 (today) | Plain (2026-12-02) |
+|---|---|---|---|
+| Passed | 16/25 | 16/25 | 16/25 |
+| Mean s/task | 29.3 | 31.6 | 13.5 |
+| Decode tok/s (total tokens / total decode time) | 31.2 | 45.9 | 68.6 |
+| Draft acceptance | 0.787 | 0.762 | 0.784 |
+| Output tokens | 20859 | 27581 | 20387 |
+
+- All three passed exactly the same tasks.
+- The slow decode is **not caused by cond-think768 mode**: plain was slower still. Output tokens and draft acceptance match the 2026-12-02 run, so the model is doing about the same work at under half the speed.
+- Decode speed of the first call varied from 17 to 46 tok/s between tasks.
+- Cause not diagnosed. Candidates, none tested: other load on the laptop (desktop apps were running; load average about 3), CPU power settings, the eGPU also driving two display outputs. Newer harness code is not ruled out by this run alone, though the server does the decoding. No GPU reset or ring timeout in the kernel log.
+- Consequence: speed comparisons between today's runs and the 2026-12-02 baseline are not valid, and speed also drifted between today's runs.
 
 ## ROCm plain slice with `-ctxcp 0` (experiment #39, 2026-12-04)
 **Completed, 25 of 25 tasks.** Run with both fixes already in place. ROCm build, gemma4-mtp, `-fa off`, `-ctxcp 0`, 6G cap, `--slice 25`. Results: `results/20261204-2038_gemma4.jsonl`. Vulkan is the 2026-12-02 baseline (`results/20261202-2054_gemma4.jsonl`, older harness, `-fa on`) on the same task ids.
@@ -28,6 +55,7 @@ Experiments #36 and #37 predate fix 1.
 
 - Prompt speed from the `sc-gen` journal: 21.9 tok/s in #37, 437.8 tok/s in #39 (all 25 tasks). `-ctxcp 0` fixed the prompt stall (confirms fix 1).
 - ROCm still takes about 2.5x as long per task as Vulkan, and decodes at about 54% of its speed. More repairs add to the time. The decode gap is not diagnosed.
+- Later note: the same-day Vulkan control (#41) was also slow, so this gap is not a clean measure of ROCm vs. Vulkan.
 - Vulkan passed two tasks that #39 failed (`react-07`, `react-15`); #39 passed none that Vulkan failed. #37 had passed `react-15`. 25 tasks is too few to call this a quality difference.
 - Peak VRAM 8865 MB. Peak host memory 3533 MB (1768 MB anon). No GPU reset or ring timeout in the kernel log during the run.
 
@@ -57,6 +85,7 @@ Settings: ROCm build, gemma4-mtp, `-fa off`, `MEM=6G`, `--slice 25`. **Cancelled
 - Thinking repair triggered on 7 tasks, rescued 4, broke 0. First-answer pass 12, after repair 16.
 - It passed exactly the same tasks as plain, at about 2.3x the time per task. think-inspect passed two more (`ts-32`, `node-03`) at twice the time of #40.
 - The draft alone averaged 16.5 s, more than plain's 13.5 s total, and decode speed was 45.9 tok/s. The cause is not diagnosed; the baseline used an older harness and `-fa on`, so this is not a clean A/B.
+- Later note: the same-code control (#41) shows the slowdown is not from cond-think768 mode.
 - Failures: 5 test failures, 3 type errors, 1 timeout. Peak VRAM 7872 MB. No GPU reset or ring timeout found in the kernel log.
 
 ## Vulkan cond-think768 slice (experiment #38, 2026-12-04)
@@ -99,7 +128,7 @@ Failure comparison (#39): 8 test failures, 3 type errors. Test 2 (#40): 5 test f
 
 Done so far:
 - Installed `transformers 5.26.0`, `peft 0.22.0`, `bitsandbytes 0.50.2`, `accelerate 1.16.0` into `.venv`; torch stayed at `2.9.1+rocm6.4`.
-- A tiny 4-bit (NF4) layer ran forward and backward on the RX 6700 XT, and the 8-bit AdamW optimizer stepped.
+- Step 1 passed (rechecked after #41): Python 3.14.4, torch 2.9.1+rocm6.4, bitsandbytes 0.50.2. A tiny 4-bit (NF4) `Linear4bit` layer on the RX 6700 XT stored its weights packed (2048 bytes vs 8192 in fp16), gave finite forward and backward results, and the 8-bit AdamW optimizer lowered the loss over 5 steps (1.339 -> 1.234).
 - Dataset check: 8 synthetic tasks, 0 overlaps with the 100 dev tasks.
 - Fix in `experiments/qlora_smoke.py`: `USE_HUB_KERNELS=NO` (offline, transformers 5.26 otherwise fails looking for a Hub kernel).
 
@@ -116,8 +145,8 @@ Weights needed: `google/gemma-4-12B-it-qat-q4_0-unquantized`, 24.0 GB on the Hub
 ## Verdicts
 | Verdict | Result | Blocker (not a No-Go on merit) |
 |---|---|---|
-| ROCm as default | Works; No-Go as default on speed (25-task slice, #39) | Prompt stall and crash are fixed. Per task it was still about 2.5x slower than the older Vulkan baseline |
-| Conditional thinking as default | No-Go on this evidence (25-task slice, #40) | No gain over plain (16/25 both) at about 2.3x the time; small slice, older baseline |
+| ROCm as default | Works; speed verdict reopened | Prompt stall and crash are fixed. The "2.5x slower" figure was against the 2026-12-02 run; against today's Vulkan control (#41) #39 was 34.0 vs 29.3 s/task and decoded 37.0 vs 31.2 tok/s. Machine speed is unstable, so neither is a clean A/B. Keep Vulkan as default for now |
+| Conditional thinking as default | No-Go on this evidence (25-task slice, #40 vs #41) | No gain over plain (16/25, same tasks) and 33% more output tokens. The earlier "2.3x the time" was mostly the speed gap to the 2026-12-02 run; small slice |
 | Local QLoRA on the 6700 XT (vs. offloading to the 7900 XT) | Pending; libraries and script work on ROCm with a 0.8B model | Gemma 4 12B weights (24 GB) not downloaded; needs approval |
 
 ## Code changes
@@ -135,8 +164,7 @@ Weights needed: `google/gemma-4-12B-it-qat-q4_0-unquantized`, 24.0 GB on the Hub
 
 ## Still to do
 1. Download the Gemma 4 12B weights (after approval), then Test 3 Run A and Run B; in Run B, poll VRAM to time its release.
-2. Commit on a branch before any benchmark, so runs log the code they used.
-3. For a clean A/B on Test 2, rerun Vulkan plain on the same 25 tasks with the current harness.
+2. Find why decode speed is low today before trusting any speed comparison (ROCm vs. Vulkan included).
 
 ## Known issue
 A run launched as a Lab job and later imported shows up twice (the two hashes differ). Use one route per run.
