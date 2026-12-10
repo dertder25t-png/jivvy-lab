@@ -46,15 +46,24 @@ Go on only if all three hold:
 2. Median fix touches ≤ 20% of the answer's lines (the signal is concentrated, so changed-token loss makes sense).
 3. ≥ 6 tasks fixed in both runs (the fix is repeatable, not sampling luck).
 
-## Step 2 (GPU, ask first): mine pairs on non-eval prompts
-- Prompt pool: there isn't one yet (8 smoke tasks; the 178 router seeds are Stack Overflow questions, not specs).
-  Need ~1,500 spec-style TS / React / Node tasks written fresh, never from eval text, each passed through
-  `qlora_smoke.check_overlap` (12-word shingles vs eval). Recommended source: Gemma writes them itself (stays local).
-- Run the same plain + repair pipeline at temp 0 and keep pairs where the draft fails tsc alone and the fix is tsc-clean.
-  No hidden tests exist for these, so they are tsc-only pairs; Step 1's compiles-vs-fixed split says how often a
-  tsc-clean fix is also correct.
-- Yield estimate from Step 1: ~31% fire × ~40% tsc-clean ≈ 12% of prompts → ~180 pairs from 1,500 prompts,
-  ~6 GPU hours (overnight).
+## Step 2 (GPU, ask first): mine pairs on non-eval prompts (code ready, 2026-12-10)
+- **One command when back at the laptop:** `setup/overnight_mine.sh` (or `TARGET=300` for a shorter night). It prints the
+  Step 1 table from the saved results, starts gemma4-mtp, grows the pool, mines pairs, and stops the server. Restartable.
+- **Seeds:** `data/mining/seed_tasks.jsonl`, 60 hand-written build tasks (20 TS, 20 React, 20 Node) in the eval's format.
+  A first draft of 60 had ~35 that were the same *concept* as an eval task (chunking, token bucket, modal, atomic JSON…);
+  all were replaced.
+- **Eval guard** (`src/mining.py`, reads only tasks.jsonl text, never tests or references): rejects a task that shares
+  a 12-word run with any eval task, has title or prompt word overlap above 0.6 / 0.5, or shares two title word stems with
+  an eval title ("Token Bucket", "Deep Freeze"). Single-word concept matches ("Interval Merger") can still slip through.
+  The miner re-checks every task before using it.
+- **Pool growth:** `tools/expand_tasks.py` has Gemma write 6 new tasks per call from 3 random seeds of the same topic
+  (temp 1.0), balanced over topic × difficulty, each passing schema check, eval guard and de-duplication. Target 1,500.
+- **Mining:** `tools/mine_pairs.py` runs exactly the eval's plain pipeline (same SYSTEM prompt, `build_prompt`, temp 0,
+  2048 tokens, word-for-word the same retry message) inside `freeze.sealed()`. A pair = draft fails tsc alone, the retry is
+  tsc-clean and different. No hidden tests exist for these tasks, so pairs are tsc-verified only; Step 1's
+  compiles-vs-fixed split says how often a tsc-clean fix is also correct. Output `data/cache/mined_pairs.jsonl` (git-ignored).
+- Yield estimate from Step 1: ~31% fire × ~40% tsc-clean ≈ 12% of tasks → ~180 pairs from 1,500 tasks. Rough time:
+  expansion ~250 calls × ~30 s ≈ 2 h, mining 1,500 × ~15 s ≈ 6 h. A `--limit 30` mining run first gives the real yield.
 
 ### Gate B: ≥ 150 overlap-checked, tsc-verified non-eval pairs. Otherwise stop and log a dead end.
 
@@ -81,3 +90,4 @@ Go on only if all three hold:
 - `tools/repair_pairs.py`: Step 1 measurement. `src/diffmask.py`: changed-token labels.
 - `setup/train_unit.sh`, `src/ramguard.py`: memory-capped training unit.
 - `tests/test_repair_pairs.py`: mask, outcome counting, "eval pairs are never trainable".
+- `src/mining.py`, `tools/expand_tasks.py`, `tools/mine_pairs.py`, `setup/overnight_mine.sh`, `data/mining/seed_tasks.jsonl`, `tests/test_mining.py`: Step 2.
