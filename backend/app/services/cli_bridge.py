@@ -855,6 +855,33 @@ def _signal_group(proc: Any, sig: int) -> None:
         pass
 
 
+# Streaming chat CLIs run in their own process groups and the systemd unit uses KillMode=process
+# (so experiments survive a Lab restart). Track them here so Lab shutdown can stop them instead
+# of leaving an agent running with no job or cancel control in the restarted backend.
+_ACTIVE_CLI_PROCS: set[Any] = set()
+_ACTIVE_CLI_LOCK = threading.Lock()
+
+
+def _track_cli_proc(proc: Any) -> None:
+    with _ACTIVE_CLI_LOCK:
+        _ACTIVE_CLI_PROCS.add(proc)
+
+
+def _untrack_cli_proc(proc: Any) -> None:
+    with _ACTIVE_CLI_LOCK:
+        _ACTIVE_CLI_PROCS.discard(proc)
+
+
+def terminate_all_cli_processes(grace_s: float = 3.0) -> int:
+    """Stop every tracked chat CLI process group (called on Lab shutdown). Returns how many were signalled."""
+    with _ACTIVE_CLI_LOCK:
+        procs = list(_ACTIVE_CLI_PROCS)
+        _ACTIVE_CLI_PROCS.clear()
+    for proc in procs:
+        terminate_process_group(proc, grace_s=grace_s)
+    return len(procs)
+
+
 def terminate_process_group(proc: Any, grace_s: float = 5.0) -> None:
     """SIGTERM the whole process group (CLI plus any children it spawned), SIGKILL if it lingers, then reap."""
     if proc is None:
@@ -1031,6 +1058,7 @@ def invoke_cli_agent_stream(
             env=_chat_env(session_id, agent),
             start_new_session=True,  # own process group so cancel/timeout can kill the CLI and its children
         )
+        _track_cli_proc(proc)
         assert proc.stdout is not None
         reader_thread = threading.Thread(target=_reader, args=(proc.stdout,), daemon=True)
         reader_thread.start()
@@ -1128,6 +1156,8 @@ def invoke_cli_agent_stream(
         _bounded_append(raw_logs, str(exc))
     finally:
         stop_reader.set()
+        if proc is not None:
+            _untrack_cli_proc(proc)
         try:
             if proc is not None and _proc_running(proc):
                 terminate_process_group(proc)

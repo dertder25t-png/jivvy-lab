@@ -54,10 +54,25 @@ def _get_session_conversation_id(session_id: str, agent: str) -> str | None:
     return None
 
 
+def _compacted_summary_snippet(row: Any) -> str:
+    """A compaction summary replaces deleted history, so keep its findings intact (ahead of the state header)."""
+    if row["sender"] != "system":
+        return ""
+    try:
+        meta = json.loads(row["plan_json"] or "{}")
+    except Exception:
+        return ""
+    if not isinstance(meta, dict) or not meta.get("compacted"):
+        return ""
+    findings = " ".join(str(b) for b in (meta.get("decisions_and_findings") or []))
+    content = (row["content"] or "").strip().replace("\n", " ")
+    return f"COMPACTED SUMMARY decisions_and_findings: {findings} | state: {content}"[:1500]
+
+
 def _build_chat_history_block(session_id: str, limit: int = 8) -> str:
     with db_session() as conn:
         rows = conn.execute(
-            "SELECT sender, content FROM chat_messages WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+            "SELECT sender, content, plan_json FROM chat_messages WHERE session_id = ? ORDER BY id DESC LIMIT ?",
             (session_id, limit),
         ).fetchall()
     if not rows:
@@ -65,7 +80,7 @@ def _build_chat_history_block(session_id: str, limit: int = 8) -> str:
     lines: list[str] = []
     total = 0
     for r in reversed(rows):
-        snippet = (r["content"] or "").strip().replace("\n", " ")[:450]
+        snippet = _compacted_summary_snippet(r) or (r["content"] or "").strip().replace("\n", " ")[:450]
         entry = f"- [{r['sender']}]: {snippet}"
         if total + len(entry) > 3500:
             break
