@@ -82,7 +82,9 @@ def build_compact_context() -> str:
             "If a run needs more time, extend it: `exp limits ID --max-runtime 10h --reason \"...\"`. "
             "Watch for 'limit_approaching' alerts.\n"
             "- MEMORY HYGIENE: `memory search` before `memory add` (same category+title updates in place); keep summaries short; "
-            "archive stale entries. For long jobs register a watcher and end the turn instead of polling for hours."
+            "archive stale entries. For long jobs register a watcher and end the turn instead of polling for hours.\n"
+            "- Each chat turn is a one-shot headless run that ends when you reply: never leave background commands or "
+            "sub-tasks running and wait for them; use the experiment queue or a watcher instead."
         )
     ]
     if SHARED_STATE_PATH.exists():
@@ -574,6 +576,74 @@ def _summarize_tool_input(inp: Any) -> str:
     return ""
 
 
+def _int(v: Any) -> int:
+    try:
+        return int(v or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _parse_agy_event(data: dict[str, Any], raw: str) -> list[dict[str, Any]]:
+    """Map agy (Antigravity CLI) stream-json events to the normalized activity events."""
+    kind = str(data.get("event") or "")
+    if kind == "init":
+        evt: dict[str, Any] = {"type": "log", "text": "agy session started"}
+        if data.get("conversation_id"):
+            evt["conversation_id"] = str(data["conversation_id"])
+        return [evt]
+    if kind == "step_update" and isinstance(data.get("step_update"), dict):
+        su = data["step_update"]
+        cid = str(su.get("conversation_id") or "")
+        state = str(su.get("state") or "").upper()
+        stype = str(su.get("step_type") or "")
+        out: list[dict[str, Any]] = []
+        if state in ("ERROR", "FAILED", "CANCELLED", "CANCELED"):
+            msg = su.get("error") or su.get("message") or (su.get("tool_info") or {}).get("output") or raw
+            out.append({"type": "error", "text": str(msg)[:300]})
+        elif stype == "agent_response" and su.get("text_delta"):
+            out.append({"type": "text_delta", "text": str(su["text_delta"])})
+        elif stype == "tool":
+            info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+            name = str(su.get("tool_name") or info.get("name") or "tool")
+            if state == "DONE":
+                o = info.get("output")
+                out.append({
+                    "type": "tool_result", "name": name,
+                    "detail": strip_ansi_and_progress(str(o))[:180] if o else "",
+                })
+            else:
+                out.append({"type": "tool_use", "name": name, "detail": _summarize_tool_input(info.get("parameters"))})
+        if cid:
+            for e in out:
+                e["conversation_id"] = cid
+        return out
+    if kind == "result":
+        res = data.get("result")
+        res = res if isinstance(res, dict) else {"response": res}
+        usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
+        status = str(res.get("status") or "SUCCESS")
+        is_err = status.upper() != "SUCCESS"
+        text = res.get("response") or res.get("text") or ""
+        if is_err:
+            text = res.get("error") or res.get("message") or text or f"agy status {status}"
+        return [{
+            "type": "result",
+            "text": str(text),
+            "tokens_in": _int(usage.get("input_tokens")),
+            "tokens_out": _int(usage.get("output_tokens")),
+            "cache_read_tokens": _int(usage.get("cache_read_tokens")),
+            "cache_creation_tokens": 0,
+            "conversation_id": str(res.get("conversation_id") or data.get("conversation_id") or ""),
+            "is_error": is_err,
+        }]
+    if kind == "error":
+        err = data.get("error") or data.get("message") or raw
+        if isinstance(err, dict):
+            err = err.get("message") or json.dumps(err)
+        return [{"type": "error", "text": str(err)[:300]}]
+    return []
+
+
 def parse_stream_event(line: str) -> list[dict[str, Any]]:
     """Parse one NDJSON or plain-text stdout line into normalized activity events."""
     raw = line.strip()
@@ -591,6 +661,9 @@ def parse_stream_event(line: str) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
     etype = str(data.get("type") or "")
     conv_id = str(data.get("session_id") or data.get("conversation_id") or "")
+
+    if "event" in data and not etype:
+        return _parse_agy_event(data, raw)
 
     # Anthropic / Claude stream-json assistant message with content blocks
     if etype == "assistant" and isinstance(data.get("message"), dict):
@@ -660,6 +733,8 @@ def parse_stream_event(line: str) -> list[dict[str, Any]]:
         cache_read = int(usage.get("cache_read_input_tokens") or 0) if isinstance(usage, dict) else 0
         cache_create = int(usage.get("cache_creation_input_tokens") or 0) if isinstance(usage, dict) else 0
         extracted = data.get("result") or data.get("response") or data.get("text") or ""
+        if isinstance(extracted, dict):
+            extracted = extracted.get("response") or extracted.get("text") or extracted.get("result") or ""
         events.append({
             "type": "result",
             "text": str(extracted) if isinstance(extracted, str) else "",

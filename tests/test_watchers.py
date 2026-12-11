@@ -1,11 +1,19 @@
 from __future__ import annotations
 
+import argparse
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
 from backend.app.db import db_session, utc_now
 from backend.app.main import app
 from backend.app.services import watchdog
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
+import labctl  # noqa: E402
 
 
 @pytest.fixture()
@@ -147,3 +155,32 @@ def test_auto_notify_skips_old_rows_and_watcher_covered(client):
     watchdog.notify_finished_experiments(on_trigger=lambda wd, r: calls.append(wd["id"]) or True)
     assert f"exp-auto-{old['id']}" not in calls and f"exp-auto-{cov['id']}" not in calls
     assert _notify_state(old["id"]) == "" and _notify_state(cov["id"]) == "watcher"
+
+
+def test_periodic_watcher_does_not_fire_right_after_creation(client, monkeypatch):
+    monkeypatch.setattr(watchdog, "get_telemetry_snapshot", lambda: {"temps": {}})
+    w = _watcher(client, watch_type="periodic", interval_s=86400)
+    _force_due(w["id"])
+    calls = []
+    watchdog.evaluate_watchers(on_trigger=lambda wd, r: calls.append(wd["id"]) or True)
+    assert w["id"] not in calls
+
+
+def test_periodic_watcher_fires_once_created_at_is_older_than_interval(client, monkeypatch):
+    monkeypatch.setattr(watchdog, "get_telemetry_snapshot", lambda: {"temps": {}})
+    w = _watcher(client, watch_type="periodic", interval_s=3600)
+    old = (datetime.now(timezone.utc) - timedelta(seconds=7200)).isoformat()
+    with db_session() as conn:
+        conn.execute("UPDATE agent_watchers SET created_at=? WHERE id=?", (old, w["id"]))
+    _force_due(w["id"])
+    calls = []
+    watchdog.evaluate_watchers(on_trigger=lambda wd, r: calls.append(wd["id"]) or True)
+    assert w["id"] in calls
+
+
+def test_watch_id_parser_accepts_w_prefix_and_plain_ints():
+    assert labctl._watch_id("15") == 15
+    assert labctl._watch_id("w15") == 15
+    assert labctl._watch_id("W15") == 15
+    with pytest.raises(argparse.ArgumentTypeError):
+        labctl._watch_id("abc")

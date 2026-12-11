@@ -69,6 +69,62 @@ def test_parse_stream_event_flags_is_error_and_usage() -> None:
     assert {"type": "usage", "context_tokens": 125} in evts
 
 
+AGY_LINES = [
+    {"event": "init", "conversation_id": "agy-1", "init": {}},
+    {"event": "step_update", "step_update": {"conversation_id": "agy-1", "step_index": 2, "state": "ACTIVE", "step_type": "tool",
+        "tool_name": "run_command", "tool_info": {"name": "run_command", "parameters": {"CommandLine": "ls -la"}}}},
+    {"event": "step_update", "step_update": {"conversation_id": "agy-1", "step_index": 2, "state": "DONE", "step_type": "tool",
+        "tool_name": "run_command", "tool_info": {"name": "run_command", "parameters": {"CommandLine": "ls -la"}, "output": "ok\n"}}},
+    {"event": "step_update", "step_update": {"conversation_id": "agy-1", "step_index": 3, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "All "}},
+    {"event": "step_update", "step_update": {"conversation_id": "agy-1", "step_index": 3, "state": "DONE", "step_type": "agent_response", "text_delta": "done."}},
+    {"event": "result", "result": {"conversation_id": "agy-1", "status": "SUCCESS", "response": "All done.",
+        "usage": {"input_tokens": 120, "output_tokens": 15, "cache_read_tokens": 80, "total_tokens": 135}}},
+]
+
+
+def _agy(i: int) -> str:
+    return json.dumps(AGY_LINES[i])
+
+
+def test_parse_agy_events() -> None:
+    assert cli_bridge.parse_stream_event(_agy(0)) == [
+        {"type": "log", "text": "agy session started", "conversation_id": "agy-1"}]
+    tu = cli_bridge.parse_stream_event(_agy(1))[0]
+    assert tu["type"] == "tool_use" and tu["name"] == "run_command" and tu["detail"] == "ls -la"
+    tr = cli_bridge.parse_stream_event(_agy(2))[0]
+    assert tr["type"] == "tool_result" and tr["detail"].startswith("ok")
+    td = cli_bridge.parse_stream_event(_agy(3))[0]
+    assert td == {"type": "text_delta", "text": "All ", "conversation_id": "agy-1"}
+    res = cli_bridge.parse_stream_event(_agy(5))[0]
+    assert res["type"] == "result" and res["text"] == "All done."
+    assert (res["tokens_in"], res["tokens_out"], res["cache_read_tokens"]) == (120, 15, 80)
+    assert res["conversation_id"] == "agy-1" and res["is_error"] is False
+
+
+def test_parse_agy_non_success_and_error() -> None:
+    bad = json.dumps({"event": "result", "result": {"conversation_id": "c", "status": "failed", "response": "", "error": "boom"}})
+    res = cli_bridge.parse_stream_event(bad)[0]
+    assert res["is_error"] is True and res["text"] == "boom"
+    err = cli_bridge.parse_stream_event(json.dumps({"event": "error", "error": "bad"}))[0]
+    assert err["type"] == "error"
+    st = json.dumps({"event": "step_update", "step_update": {"state": "ERROR", "step_type": "tool", "message": "x"}})
+    assert cli_bridge.parse_stream_event(st)[0]["type"] == "error"
+
+
+def test_generic_result_dict_never_empty() -> None:
+    evts = cli_bridge.parse_stream_event(json.dumps({"result": {"response": "hello"}}))
+    assert evts[0]["text"] == "hello"
+
+
+def test_stream_agy_end_to_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    init_db()
+    _patch_cli(monkeypatch, [_agy(i) + "\n" for i in range(len(AGY_LINES))], 0)
+    res = cli_bridge.invoke_cli_agent_stream("agy", "r", "hi", include_context=False, heartbeat_interval_s=0)
+    assert res["status"] == "success"
+    assert res["output"] == "All done."
+    assert res["conversation_id"] == "agy-1"
+
+
 # ---------- subprocess handling (fake Popen) ----------
 
 class _FakeProc:

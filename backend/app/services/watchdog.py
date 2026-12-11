@@ -413,8 +413,10 @@ def _evaluate_watchers_locked(
                     reason = "Experiment status changed: " + ", ".join(changed)
         else:
             # periodic check-in
-            last_trig = _parse_iso(w.get("last_triggered_at") or "")
-            if not last_trig or (now - last_trig).total_seconds() >= interval:
+            # Baseline: last trigger, else the watcher's creation time (so a new
+            # periodic watcher waits one full interval). Both missing -> fire.
+            baseline = _parse_iso(w.get("last_triggered_at") or "") or _parse_iso(w.get("created_at") or "")
+            if not baseline or (now - baseline).total_seconds() >= interval:
                 snap = get_telemetry_snapshot()
                 temps = snap.get("temps", {})
                 with db_session() as conn:

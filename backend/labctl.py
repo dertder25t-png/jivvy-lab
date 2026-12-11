@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -829,6 +830,14 @@ def _numnull(cast):
 
 # ---------- parser ----------
 
+def _watch_id(v):
+    """Accept '15', 'w15' or 'W15' for watcher ids; anything else is an argparse error."""
+    m = re.fullmatch(r"[wW]?(\d+)", str(v).strip())
+    if not m:
+        raise argparse.ArgumentTypeError(f"invalid watcher id: {v!r} (use 15 or w15)")
+    return int(m.group(1))
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="labctl", formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -890,7 +899,7 @@ def build_parser():
     x.add_argument("--session", default=None, help="default: auto (this chat session)"); x.add_argument("--oneshot", action="store_true")
     x.add_argument("--on", choices=["done", "any"], default=None, help="experiment watchers: done = fire once when finished (default), any = every status change")
     for name in ("rm", "trigger"):
-        x = add(name, f"{name} a watcher", f"labctl watch {name} 3", ws); x.add_argument("id", type=int)
+        x = add(name, f"{name} a watcher", f"labctl watch {name} 3", ws); x.add_argument("id", type=_watch_id)
     w.set_defaults(fn=cmd_watch)
 
     mm = add("mem", "memory/swap safety limits (hard bounds are enforced by the Lab)", "labctl mem\n  labctl mem set --memory-max 20 --memguard-kill 3 --reason \"bigger model\"\n  labctl mem swap 16 --reason \"...\"\n  labctl mem preflight 12")

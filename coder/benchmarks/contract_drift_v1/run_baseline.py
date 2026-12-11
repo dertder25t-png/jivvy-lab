@@ -27,6 +27,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--k", type=int, default=4); ap.add_argument("--model", default="gemma4")
     ap.add_argument("--temp", type=float, default=0.7); ap.add_argument("--max-tokens", type=int, default=4096)
+    ap.add_argument("--seed-base", type=int, default=1000, help="sample i uses seed seed_base+i")
     ap.add_argument("--tasks-dir", default="tasks"); ap.add_argument("--only", default="", help="comma list of task-id prefixes, e.g. t6,t7")
     ap.add_argument("--out", default=str(HERE / "results" / "baseline.jsonl"))
     a = ap.parse_args()
@@ -42,7 +43,7 @@ def main():
         for i in range(a.k):
             t0 = time.time()
             r = chat(a.model, [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
-                     max_tokens=a.max_tokens, temperature=a.temp, seed=1000 + i)
+                     max_tokens=a.max_tokens, temperature=a.temp, seed=a.seed_base + i)
             files = parse_files(r["text"])
             res = score(tdir, files, completion_tokens=r["completion_tokens"], timeout_s=40, tsc_timeout_s=30)
             row = {"task": task["id"], "sample": i, "reward": res.reward, "tier": res.tier, "tsc_ok": res.tsc_ok,

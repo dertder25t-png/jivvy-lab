@@ -1,0 +1,19 @@
+{
+  "id": 45,
+  "title": "[StreamCoder] Rerun Vulkan plain full 100-task baseline on RX 7900 XT",
+  "script_path": "experiments/streamcoder_runner.py",
+  "args": [
+    "--label",
+    "7900xt-vulkan-plain-full100",
+    "--mode",
+    "plain",
+    "--backend",
+    "vulkan"
+  ],
+  "spec": {},
+  "compute_budget_s": 7200,
+  "spec_hash": "02b3528c41c41aee40bd7f8aefc0a6491f85147a7c2805f079141acccfc8f272",
+  "benchmark_hash": "667bdc5fc03d356c606f7edc46649bc29fbe8ea4042a946a0aa1043cbbdc936d",
+  "approved_by": "researcher",
+  "locked_at": "2026-12-09T04:49:47.175329+00:00"
+}

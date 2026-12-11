@@ -1,0 +1,12 @@
+{
+  "id": 47,
+  "title": "[Env] Lab machine inventory (read-only)",
+  "script_path": "experiments/lab_inventory.py",
+  "args": [],
+  "spec": {},
+  "compute_budget_s": 300,
+  "spec_hash": "153a08fa744da6fc19ed107fd75ffec11e429f6776d9eafe366603d56f523e79",
+  "benchmark_hash": "8ba8237987ffb77d086308364364a11e5b808b878305721e9ed7867118b0d0dc",
+  "approved_by": "researcher",
+  "locked_at": "2026-12-09T05:31:17.252962+00:00"
+}
