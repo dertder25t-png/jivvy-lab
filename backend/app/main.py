@@ -21,7 +21,7 @@ from .routes.chat import (
     _launch_chat_stream_job,
     _on_watcher_triggered,
 )
-from .services.cli_bridge import invoke_cli_agent_stream
+from .services.cli_bridge import invoke_cli_agent_stream, terminate_all_cli_processes
 from .services.git_history import get_working_diff
 from .services.controller import recover_running_experiments
 from .services.keep_awake import cleanup_stale_inhibitors
@@ -86,6 +86,8 @@ async def lifespan(_app: FastAPI):
         stop_event.set()
         if task is not None:
             task.cancel()
+        # Experiments are meant to outlive a restart; chat agents are not (their jobs live in memory).
+        _step("terminate_chat_cli_processes", terminate_all_cli_processes)
 
 
 app = FastAPI(

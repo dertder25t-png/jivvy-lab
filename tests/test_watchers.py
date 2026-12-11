@@ -184,3 +184,33 @@ def test_watch_id_parser_accepts_w_prefix_and_plain_ints():
     assert labctl._watch_id("W15") == 15
     with pytest.raises(argparse.ArgumentTypeError):
         labctl._watch_id("abc")
+
+def test_auto_notify_not_suppressed_by_spent_oneshot_watcher(client):
+    # A one-shot 'any' watcher that already fired on 'running' cannot deliver the result.
+    e = _exp(client, {"X-Jivvy-Session": "chat-s", "X-Jivvy-Agent": "claude"})
+    w = _watcher(client, target=str(e["id"]), session_id="chat-s", agent="claude", trigger_pattern="any", oneshot=True)
+    with db_session() as conn:
+        conn.execute(
+            "UPDATE agent_watchers SET enabled = 0, last_state = ?, last_triggered_at = ? WHERE id = ?",
+            (f"{e['id']}:running", utc_now(), w["id"]),
+        )
+    _set(e["id"], status="completed")
+    calls = []
+    watchdog.notify_finished_experiments(on_trigger=lambda wd, r: calls.append(wd["id"]) or True)
+    assert f"exp-auto-{e['id']}" in calls
+    assert _notify_state(e["id"]) == "sent"
+
+
+def test_auto_notify_skipped_when_spent_watcher_delivered_final_state(client):
+    e = _exp(client, {"X-Jivvy-Session": "chat-d", "X-Jivvy-Agent": "claude"})
+    w = _watcher(client, target=str(e["id"]), session_id="chat-d", agent="claude", oneshot=True)
+    with db_session() as conn:
+        conn.execute(
+            "UPDATE agent_watchers SET enabled = 0, last_state = ?, last_triggered_at = ? WHERE id = ?",
+            (f"done:{e['id']}:completed", utc_now(), w["id"]),
+        )
+    _set(e["id"], status="completed")
+    calls = []
+    watchdog.notify_finished_experiments(on_trigger=lambda wd, r: calls.append(wd["id"]) or True)
+    assert f"exp-auto-{e['id']}" not in calls
+    assert _notify_state(e["id"]) == "watcher"

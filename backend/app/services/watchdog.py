@@ -314,11 +314,25 @@ def notify_finished_experiments(
         eid, sid = int(e["id"]), e["origin_session_id"]
         agent = e["origin_agent"] or "claude"
         with db_session() as conn:
-            covered = conn.execute(
-                "SELECT 1 FROM agent_watchers WHERE watch_type = 'experiment' AND target = ? AND session_id = ? "
-                "AND (enabled = 1 OR COALESCE(last_triggered_at,'') != '') LIMIT 1",
+            wrows = conn.execute(
+                "SELECT enabled, last_state, last_triggered_at FROM agent_watchers "
+                "WHERE watch_type = 'experiment' AND target = ? AND session_id = ?",
                 (str(eid), sid),
-            ).fetchone()
+            ).fetchall()
+        # Covered only by a watcher that will still fire, or one that already delivered a final state.
+        # A disabled one-shot watcher that fired earlier (e.g. on 'running') cannot deliver the result.
+        final_states = {f"{eid}:{st}" for st in FINAL_EXPERIMENT_STATUSES}
+        covered = any(
+            int(w["enabled"] or 0) == 1
+            or (
+                (w["last_triggered_at"] or "")
+                and (
+                    (w["last_state"] or "").startswith(f"done:{eid}:")
+                    or bool(final_states & set((w["last_state"] or "").split(";")))
+                )
+            )
+            for w in wrows
+        )
         if covered:
             state = "watcher"
         else:

@@ -403,7 +403,9 @@ def main(argv=None):
     ap.add_argument("--think-sampling", choices=["greedy", "card"], default="greedy",
                     help="sampling for thinking turns: greedy = temp 0; card = temp 1.0, top_p 0.95, top_k 64, seed 1")
     ap.add_argument("--abort-slow", type=float, default=0, help="stop (no stats row) if the first 5 tasks average more than this many seconds")
-    ap.add_argument("--mode", choices=["cond-think768"], help="plain draft; one think768 repair only if tsc fails (src/cond.py)")
+    ap.add_argument("--mode", choices=["cond-think768", "hazard-probe"],
+                    help="cond-think768: plain draft; one think768 repair only if tsc fails (src/cond.py). "
+                         "hazard-probe: plain draft + gated hazard probes and one monotone repair (src/hazard.py)")
     ap.add_argument("--slice", type=int, default=0, help="run a deterministic stratified sample of N tasks (no stat-sheet row unless --log-slice)")
     ap.add_argument("--log-slice", action="store_true", help="--slice: append the row to stats/runs.jsonl, marked with \"slice\": N")
     ap.add_argument("--require-backend", choices=["rocm", "vulkan"], help="abort unless the running llama-server uses this backend")
@@ -472,9 +474,9 @@ def main(argv=None):
             from . import moonshot
             code, info = moonshot.solve(t, a)
         elif a.mode:
-            from . import cond
+            from . import cond, hazard
             with freeze.sealed():
-                code, info = cond.solve(t, a)
+                code, info = (hazard if a.mode == "hazard-probe" else cond).solve(t, a)
         else:
             from . import pipeline, runmetrics, telemetry
             telemetry.get()
@@ -538,7 +540,7 @@ def main(argv=None):
         if not a.reference:
             info.update(timing(info, gen_wall, time.time() - t_g))
         if a.mode and not a.reference:
-            cond.grade_draft(t, info, ok, code)  # reporting only, not counted in harness_s
+            (hazard if a.mode == "hazard-probe" else cond).grade_draft(t, info, ok, code)  # reporting only, not counted in harness_s
         if a.tdd and not a.reference:
             tdd.add_miss_reason(info, ok)
         if a.arch and not a.reference:
@@ -591,8 +593,8 @@ def main(argv=None):
                 extra["arch"] = moonshot.summarize(results)
                 print("  arch: " + json.dumps(extra["arch"]))
             if a.mode:
-                from . import cond
-                extra["arch"] = cond.summarize(results)
+                from . import cond, hazard
+                extra["arch"] = (hazard if a.mode == "hazard-probe" else cond).summarize(results)
                 print("  arch: " + json.dumps(extra["arch"]))
             if a.brains:
                 extra["brains"] = dict(warm=warm_info, restore_ms_mean=round(sum(r["restore_ms"] for r in results) / n, 1),

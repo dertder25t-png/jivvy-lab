@@ -183,6 +183,19 @@ def get_telemetry_snapshot() -> dict[str, Any]:
     }
 
 
+def read_log_tail(path: Path, tail_lines: int = 10, max_bytes: int = 64 * 1024) -> str:
+    """Last `tail_lines` lines of a file, reading at most `max_bytes` from its end (logs can be huge)."""
+    with path.open("rb") as fh:
+        fh.seek(0, 2)
+        size = fh.tell()
+        fh.seek(max(0, size - max_bytes))
+        data = fh.read()
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    if size > max_bytes and lines:
+        lines = lines[1:]  # first line is probably partial
+    return "\n".join(lines[-tail_lines:])
+
+
 def get_active_run_logs(experiments: list[dict[str, Any]], tail_lines: int = 10) -> list[dict[str, Any]]:
     """Collect compact log tails for active/running experiments for SSE batching."""
     logs: list[dict[str, Any]] = []
@@ -193,7 +206,7 @@ def get_active_run_logs(experiments: list[dict[str, Any]], tail_lines: int = 10)
             p = Path(lp)
             if p.exists() and p.is_file():
                 try:
-                    tail = "\n".join(p.read_text(errors="replace").splitlines()[-tail_lines:])
+                    tail = read_log_tail(p, tail_lines)
                 except OSError:
                     tail = ""
         logs.append({
