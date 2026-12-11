@@ -31,7 +31,6 @@ from ..schemas import (
     MemoryUpdateReq,
 )
 from ..services.brain_live import get_live_brain_runs
-from ..services.brain_smoke import probe_saved_brain, run_brain_smoke_test
 from ..services.controller import (
     approve_and_lock_experiment,
     cancel_experiment,
@@ -481,6 +480,8 @@ def get_brain_session(session_id: int) -> dict[str, Any]:
 
 @router.post("/api/brain/smoke-test")
 def create_brain_smoke_test(req: BrainSmokeTestReq) -> dict[str, Any]:
+    from ..services.brain_smoke import run_brain_smoke_test  # lazy: torch is ~500 MB, load only when used
+
     result = run_brain_smoke_test(
         title=req.title.strip() or "TinyDecisionTransformer Smoke Test",
         epochs=req.epochs,
@@ -534,6 +535,8 @@ def probe_brain_session(session_id: int, req: BrainProbeReq) -> dict[str, Any]:
     ckpt = row["checkpoint_path"]
     if not ckpt or not Path(ckpt).exists():
         raise HTTPException(400, "Checkpoint not available for this session; run a new smoke test.")
+    from ..services.brain_smoke import probe_saved_brain  # lazy: avoids loading torch at startup
+
     return probe_saved_brain(ckpt, req.tokens)
 
 
